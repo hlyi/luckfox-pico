@@ -21,6 +21,3 @@ done
 
 # Synchronize system time with NTP server
 ntpd -q && hwclock -w || (hwclock -r && hwclock -s)
-
-# Turn off work LED to indicate process completion
-echo 0 > /sys/class/leds/work/brightness

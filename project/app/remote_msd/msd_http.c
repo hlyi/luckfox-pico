@@ -42,6 +42,9 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include "config_store.h"
+#include "msd_config.h"
+
 #ifndef NBD_CMD_READ
 #define NBD_CMD_READ 0
 #define NBD_CMD_WRITE 1
@@ -1297,6 +1300,7 @@ struct Options {
 	int daemonize;
 	int probe_timeout;
 	int disk;
+	struct MsdConfig config;
 };
 
 static void usage(const char *prog)
@@ -1393,6 +1397,27 @@ static int parse_options(int argc, char **argv, struct Options *o)
 		return -1;
 	}
 	return 0;
+}
+
+static void load_saved_options(struct Options *o)
+{
+	char *buf;
+	size_t len;
+
+	msd_config_init(&o->config);
+	buf = malloc(CONFIG_STORE_MAX_PAYLOAD + 1);
+	if (!buf) {
+		log_msg("out of memory for configuration buffer");
+		return;
+	}
+	if (config_store_load(buf, CONFIG_STORE_MAX_PAYLOAD, &len) < 0) {
+		free(buf);
+		return;
+	}
+	buf[len] = '\0';
+	if (msd_config_from_json(&o->config, buf, len) < 0)
+		log_msg("ignoring invalid saved configuration");
+	free(buf);
 }
 
 static int probe_with_retry(struct Media *m, const char *url,
@@ -1683,37 +1708,6 @@ static void url_decode(const char *in, char *out, size_t outsz)
 	out[j] = '\0';
 }
 
-static void html_escape(const char *in, char *out, size_t outsz)
-{
-	size_t j = 0;
-
-	if (outsz == 0)
-		return;
-	for (; *in && j + 1 < outsz; in++) {
-		const char *rep;
-		char tmp[2];
-		switch (*in) {
-		case '&': rep = "&amp;"; break;
-		case '<': rep = "&lt;"; break;
-		case '>': rep = "&gt;"; break;
-		case '"': rep = "&quot;"; break;
-		case '\'': rep = "&#39;"; break;
-		default:
-			if ((unsigned char)*in >= 0x20) {
-				tmp[0] = *in;
-				tmp[1] = '\0';
-				rep = tmp;
-			} else {
-				rep = "";
-			}
-			break;
-		}
-		while (*rep && j + 1 < outsz)
-			out[j++] = *rep++;
-	}
-	out[j] = '\0';
-}
-
 static void json_escape(const char *in, char *out, size_t outsz)
 {
 	size_t j = 0;
@@ -1758,7 +1752,7 @@ static void web_send_text(int fd, int code, const char *reason,
 }
 
 static int web_read_request(int fd, char method[16], char target[1024],
-			    char body[2048])
+			    char *body, size_t body_cap, size_t *body_len)
 {
 	char buf[8192];
 	size_t used = 0;
@@ -1766,6 +1760,8 @@ static int web_read_request(int fd, char method[16], char target[1024],
 	size_t content_len = 0;
 
 	body[0] = '\0';
+	if (body_len)
+		*body_len = 0;
 	method[0] = target[0] = '\0';
 	while (used < sizeof(buf) - 1) {
 		ssize_t n = recv(fd, buf + used, sizeof(buf) - 1 - used, 0);
@@ -1805,12 +1801,10 @@ static int web_read_request(int fd, char method[16], char target[1024],
 	{
 		unsigned char *start = (unsigned char *)(hdr_end + 4);
 		size_t avail = (size_t)(buf + used - (char *)start);
-		size_t need = content_len < sizeof(buf) ? content_len : 0;
+		size_t need = content_len;
 		size_t take;
-		if (content_len > 0 && need == 0)
+		if (need > body_cap - 1)
 			return -1;
-		if (need > 2047)
-			need = 2047;
 		take = avail < need ? avail : need;
 		if (take)
 			memcpy(body, start, take);
@@ -1823,6 +1817,8 @@ static int web_read_request(int fd, char method[16], char target[1024],
 			take += (size_t)n;
 		}
 		body[take] = '\0';
+		if (body_len)
+			*body_len = take;
 	}
 	return 0;
 }
@@ -1855,67 +1851,328 @@ static int get_param(const char *str, const char *name, char *out, size_t outsz)
 	return -1;
 }
 
-static void web_send_page(int fd, struct Session *s,
-			  const struct Options *opt)
-{
-	char html[8192];
-	char esc_url[2200];
-	char esc_err[1100];
-	int n;
-	size_t off = 0;
+static const char g_page_html[] =
+"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+"<title>Luckfox Remote Media</title>"
+"<style>"
+"body{font-family:sans-serif;max-width:760px;margin:1em auto;padding:0 1em}"
+"table{width:100%;border-collapse:collapse}"
+"th,td{padding:.4em;border-bottom:1px solid #ccc;text-align:left}"
+"td.url{word-break:break-all}td.mode{white-space:nowrap}"
+".ok{color:#060}.error{color:#b00}.empty{color:#666}"
+"input[type=text]{width:100%;max-width:520px;box-sizing:border-box}"
+"#edit-box{border:1px solid #ccc;padding:0 1em 1em;margin:1em 0}"
+"</style></head><body>"
+"<h2>Luckfox Remote Media</h2>"
+"<div id=\"status\">Loading...</div>"
+"<p id=\"stop-row\" style=\"display:none\"><button id=\"stop-media\" type=\"button\">Unmount</button></p>"
+"<h3>Available URLs</h3>"
+"<table><thead><tr><th>Use</th><th>Name</th><th>Mode</th><th>URL</th><th></th></tr></thead>"
+"<tbody id=\"url-list\"></tbody></table>"
+"<p><button id=\"mount-selected\" type=\"button\">Mount selected URL</button> "
+"<button id=\"save-config\" type=\"button\">Save configuration</button></p>"
+"<div id=\"edit-box\" style=\"display:none\">"
+"<h3>Edit URL</h3>"
+"<p><input id=\"edit-name\" type=\"text\" placeholder=\"Name\"></p>"
+"<p><input id=\"edit-url\" type=\"text\" placeholder=\"http://192.168.1.10/image.iso\"></p>"
+"<p><label>Mode <select id=\"edit-mode\">"
+"<option value=\"cdrom\">CD-ROM</option>"
+"<option value=\"disk\">USB disk</option>"
+"</select></label></p>"
+"<button id=\"save-edit\" type=\"button\">Apply edit</button> "
+"<button id=\"cancel-edit\" type=\"button\">Cancel</button>"
+"</div>"
+"<h3>Add URL</h3>"
+"<p><input id=\"new-name\" type=\"text\" placeholder=\"Name, for example Ubuntu ISO\"></p>"
+"<p><input id=\"new-url\" type=\"text\" placeholder=\"http://192.168.1.10/image.iso\"></p>"
+"<p><label>Mode <select id=\"new-mode\">"
+"<option value=\"\">Auto (from file type)</option>"
+"<option value=\"cdrom\">CD-ROM</option>"
+"<option value=\"disk\">USB disk</option>"
+"</select></label></p>"
+"<button id=\"add-url\" type=\"button\">Add URL</button>"
+"<div id=\"message\"></div>"
+"<script src=\"/app.js\"></script>"
+"</body></html>";
 
-	esc_url[0] = '\0';
-	esc_err[0] = '\0';
-	n = snprintf(html + off, sizeof(html) - off,
-		     "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-		     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-		     "<title>Luckfox Remote Media</title></head><body>"
-		     "<h2>Luckfox Remote Media</h2>");
-	if (n > 0)
-		off += (size_t)n;
-	if (s->running) {
-		html_escape(s->url, esc_url, sizeof(esc_url));
-		n = snprintf(html + off, sizeof(html) - off,
-			     "<p>State: <b>mounted</b><br>Type: %s<br>URL: %s<br>Size: %lld bytes</p>"
-			     "<form method=\"post\" action=\"/stop\">"
-			     "<button type=\"submit\">Unmount</button></form>",
-			     s->disk ? "USB disk" : "CD-ROM", esc_url, s->size);
-	} else {
-		n = snprintf(html + off, sizeof(html) - off,
-			     "<p>State: <b>idle</b> (no media mounted)</p>");
-	}
-	if (n > 0 && off + (size_t)n < sizeof(html))
-		off += (size_t)n;
-	if (g_last_error[0] && !s->running) {
-		html_escape(g_last_error, esc_err, sizeof(esc_err));
-		n = snprintf(html + off, sizeof(html) - off,
-			     "<p style=\"color:#b00\">Last error: %s</p>", esc_err);
-		if (n > 0 && off + (size_t)n < sizeof(html))
-			off += (size_t)n;
-	}
-	n = snprintf(html + off, sizeof(html) - off,
-		     "<h3>Mount image URL</h3>"
-		     "<form method=\"post\" action=\"/mount\">"
-		     "<label><input type=\"radio\" name=\"mode\" value=\"cdrom\"%s> "
-		     "CD-ROM (ISO/UDF)</label> "
-		     "<label><input type=\"radio\" name=\"mode\" value=\"disk\"%s> "
-		     "USB disk (.img)</label><br>"
-		     "<input type=\"text\" name=\"url\" size=\"64\" "
-		     "placeholder=\"http://192.168.1.10/image.iso\" value=\"%s\"> "
-		     "<button type=\"submit\">Mount</button></form>"
-		     "<p>Plain http:// URLs only. Mounting replaces the current media.</p>"
-		     "</body></html>",
-		     opt->disk ? "" : " checked",
-		     opt->disk ? " checked" : "", esc_url);
-	if (n > 0 && off + (size_t)n < sizeof(html))
-		off += (size_t)n;
-	web_send(fd, 200, "OK", "text/html; charset=utf-8", NULL, html, off);
+static const char g_app_js[] =
+"(function () {\n"
+"'use strict';\n"
+"var config = { urls: [], last_used: '' };\n"
+"var selectedUrl = '';\n"
+"var statusEl = document.getElementById('status');\n"
+"var stopRow = document.getElementById('stop-row');\n"
+"var messageEl = document.getElementById('message');\n"
+"var listEl = document.getElementById('url-list');\n"
+"var nameInput = document.getElementById('new-name');\n"
+"var urlInput = document.getElementById('new-url');\n"
+"var newMode = document.getElementById('new-mode');\n"
+"var editBoxEl = document.getElementById('edit-box');\n"
+"var editName = document.getElementById('edit-name');\n"
+"var editUrl = document.getElementById('edit-url');\n"
+"var editMode = document.getElementById('edit-mode');\n"
+"var editingUrl = '';\n"
+"function setMessage(text, isError) {\n"
+"  messageEl.textContent = text;\n"
+"  messageEl.className = isError ? 'error' : 'ok';\n"
+"}\n"
+"function guessMode(url) {\n"
+"  var path = String(url || '').split(/[?#]/)[0];\n"
+"  var slash = path.lastIndexOf('/');\n"
+"  var file = slash >= 0 ? path.slice(slash + 1) : path;\n"
+"  var dot = file.lastIndexOf('.');\n"
+"  if (dot >= 0) {\n"
+"    var ext = file.slice(dot + 1).toLowerCase();\n"
+"    if (ext === 'iso' || ext === 'udf') return 'cdrom';\n"
+"  }\n"
+"  return 'disk';\n"
+"}\n"
+"function modeLabel(mode) {\n"
+"  return mode === 'disk' ? 'USB disk' : 'CD-ROM';\n"
+"}\n"
+"function selectedRadioUrl() {\n"
+"  var radios = document.getElementsByName('url-choice');\n"
+"  for (var i = 0; i < radios.length; i++) {\n"
+"    if (radios[i].checked) return radios[i].value;\n"
+"  }\n"
+"  return '';\n"
+"}\n"
+"function findEntry(url) {\n"
+"  for (var i = 0; i < config.urls.length; i++) {\n"
+"    if (config.urls[i].url === url) return config.urls[i];\n"
+"  }\n"
+"  return null;\n"
+"}\n"
+"function renderConfig(preferred) {\n"
+"  listEl.textContent = '';\n"
+"  if (config.urls.length === 0) {\n"
+"    var empty = document.createElement('tr');\n"
+"    var cell = document.createElement('td');\n"
+"    cell.colSpan = 5;\n"
+"    cell.className = 'empty';\n"
+"    cell.textContent = 'No saved URLs. Add one below.';\n"
+"    empty.appendChild(cell);\n"
+"    listEl.appendChild(empty);\n"
+"    return;\n"
+"  }\n"
+"  var choice = preferred || selectedRadioUrl() || selectedUrl || config.last_used;\n"
+"  if (choice && !findEntry(choice)) choice = config.urls[0].url;\n"
+"  config.urls.forEach(function (item) {\n"
+"    var row = document.createElement('tr');\n"
+"    var useCell = document.createElement('td');\n"
+"    var radio = document.createElement('input');\n"
+"    radio.type = 'radio';\n"
+"    radio.name = 'url-choice';\n"
+"    radio.value = item.url;\n"
+"    radio.checked = (item.url === choice);\n"
+"    radio.addEventListener('change', function () { selectedUrl = item.url; });\n"
+"    useCell.appendChild(radio);\n"
+"    row.appendChild(useCell);\n"
+"    var nameCell = document.createElement('td');\n"
+"    nameCell.textContent = item.name;\n"
+"    row.appendChild(nameCell);\n"
+"    var modeCell = document.createElement('td');\n"
+"    modeCell.className = 'mode';\n"
+"    modeCell.textContent = modeLabel(item.mode);\n"
+"    row.appendChild(modeCell);\n"
+"    var urlCell = document.createElement('td');\n"
+"    urlCell.className = 'url';\n"
+"    urlCell.textContent = item.url;\n"
+"    row.appendChild(urlCell);\n"
+"    var actionCell = document.createElement('td');\n"
+"    actionCell.className = 'actions';\n"
+"    var edit = document.createElement('button');\n"
+"    edit.type = 'button';\n"
+"    edit.textContent = 'Edit';\n"
+"    edit.addEventListener('click', function () { startEdit(item.url); });\n"
+"    actionCell.appendChild(edit);\n"
+"    actionCell.appendChild(document.createTextNode(' '));\n"
+"    var del = document.createElement('button');\n"
+"    del.type = 'button';\n"
+"    del.textContent = 'Delete';\n"
+"    del.addEventListener('click', function () { removeUrl(item.url); });\n"
+"    actionCell.appendChild(del);\n"
+"    row.appendChild(actionCell);\n"
+"    listEl.appendChild(row);\n"
+"  });\n"
+"}\n"
+"function requestJson(url, options) {\n"
+"  return fetch(url, options).then(function (res) {\n"
+"    return res.text().then(function (text) {\n"
+"      if (!res.ok) throw new Error(text || ('Request failed: ' + res.status));\n"
+"      return text ? JSON.parse(text) : null;\n"
+"    });\n"
+"  });\n"
+"}\n"
+"function refreshStatus() {\n"
+"  return requestJson('/status').then(function (st) {\n"
+"    if (st.state === 'mounted') {\n"
+"      stopRow.style.display = '';\n"
+"      statusEl.textContent = 'Mounted (' + modeLabel(st.mode) + '): ' + st.url + ' (' + st.size + ' bytes)';\n"
+"    } else {\n"
+"      stopRow.style.display = 'none';\n"
+"      statusEl.textContent = 'Idle: no media mounted';\n"
+"    }\n"
+"  }).catch(function (err) { statusEl.textContent = err.message; });\n"
+"}\n"
+"function loadConfig() {\n"
+"  return requestJson('/api/config').then(function (data) {\n"
+"    var entries = [];\n"
+"    if (data && Array.isArray(data.urls)) {\n"
+"      entries = data.urls.filter(function (item) {\n"
+"        return item && typeof item.name === 'string' && typeof item.url === 'string';\n"
+"      }).map(function (item) {\n"
+"        return {\n"
+"          name: item.name,\n"
+"          url: item.url,\n"
+"          mode: (item.mode === 'cdrom' || item.mode === 'disk') ? item.mode : guessMode(item.url)\n"
+"        };\n"
+"      });\n"
+"    }\n"
+"    config.urls = entries;\n"
+"    config.last_used = (data && typeof data.last_used === 'string') ? data.last_used : '';\n"
+"    selectedUrl = config.last_used;\n"
+"    renderConfig(config.last_used);\n"
+"  }).catch(function (err) { setMessage(err.message, true); });\n"
+"}\n"
+"function addUrl() {\n"
+"  var name = nameInput.value.trim();\n"
+"  var url = urlInput.value.trim();\n"
+"  if (!name) { setMessage('Enter a name for the URL.', true); return; }\n"
+"  if (!/^http:\\/\\//i.test(url)) { setMessage('URL must start with http://', true); return; }\n"
+"  if (/\\s/.test(url)) { setMessage('URL must not contain spaces.', true); return; }\n"
+"  if (findEntry(url)) { setMessage('This URL is already in the list.', true); return; }\n"
+"  var mode = newMode.value || guessMode(url);\n"
+"  config.urls.push({ name: name, url: url, mode: mode });\n"
+"  setMessage('URL added as ' + modeLabel(mode) + '. Click Save configuration to write it to userdata.', false);\n"
+"  selectedUrl = url;\n"
+"  nameInput.value = '';\n"
+"  urlInput.value = '';\n"
+"  newMode.value = '';\n"
+"  renderConfig(url);\n"
+"}\n"
+"function startEdit(url) {\n"
+"  var entry = findEntry(url);\n"
+"  if (!entry) return;\n"
+"  editingUrl = url;\n"
+"  editName.value = entry.name;\n"
+"  editUrl.value = entry.url;\n"
+"  editMode.value = entry.mode === 'disk' ? 'disk' : 'cdrom';\n"
+"  editBoxEl.style.display = '';\n"
+"  setMessage('Editing URL. Click Apply edit, then Save configuration.', false);\n"
+"  editName.focus();\n"
+"}\n"
+"function saveEdit() {\n"
+"  var entry = findEntry(editingUrl);\n"
+"  if (!entry) { cancelEdit(); return; }\n"
+"  var name = editName.value.trim();\n"
+"  var url = editUrl.value.trim();\n"
+"  var mode = editMode.value === 'disk' ? 'disk' : 'cdrom';\n"
+"  if (!name) { setMessage('Enter a name for the URL.', true); return; }\n"
+"  if (!/^http:\\/\\//i.test(url)) { setMessage('URL must start with http://', true); return; }\n"
+"  if (/\\s/.test(url)) { setMessage('URL must not contain spaces.', true); return; }\n"
+"  if (url !== editingUrl && findEntry(url)) { setMessage('This URL is already in the list.', true); return; }\n"
+"  var oldUrl = entry.url;\n"
+"  entry.name = name;\n"
+"  entry.url = url;\n"
+"  entry.mode = mode;\n"
+"  if (config.last_used === oldUrl) config.last_used = url;\n"
+"  if (selectedUrl === oldUrl) selectedUrl = url;\n"
+"  editingUrl = '';\n"
+"  editBoxEl.style.display = 'none';\n"
+"  renderConfig(url);\n"
+"  setMessage('URL updated as ' + modeLabel(mode) + '. Click Save configuration to write it to userdata.', false);\n"
+"}\n"
+"function cancelEdit() {\n"
+"  editingUrl = '';\n"
+"  editBoxEl.style.display = 'none';\n"
+"}\n"
+"function removeUrl(url) {\n"
+"  config.urls = config.urls.filter(function (item) { return item.url !== url; });\n"
+"  if (config.last_used === url) config.last_used = '';\n"
+"  if (editingUrl === url) cancelEdit();\n"
+"  if (selectedUrl === url) {\n"
+"    selectedUrl = config.last_used || (config.urls[0] ? config.urls[0].url : '');\n"
+"  }\n"
+"  renderConfig(selectedUrl);\n"
+"  setMessage('URL removed. Click Save configuration to write it to userdata.', false);\n"
+"}\n"
+"function saveConfig() {\n"
+"  var payload = JSON.stringify({ urls: config.urls, last_used: config.last_used });\n"
+"  setMessage('Saving configuration...', false);\n"
+"  requestJson('/api/config', {\n"
+"    method: 'POST',\n"
+"    headers: { 'Content-Type': 'application/json' },\n"
+"    body: payload\n"
+"  }).then(function (saved) {\n"
+"    config.urls = saved.urls || [];\n"
+"    config.last_used = saved.last_used || '';\n"
+"    selectedUrl = config.last_used || selectedUrl;\n"
+"    renderConfig(selectedUrl);\n"
+"    setMessage('Configuration saved.', false);\n"
+"  }).catch(function (err) { setMessage(err.message, true); });\n"
+"}\n"
+"function mountSelected() {\n"
+"  var url = selectedRadioUrl();\n"
+"  if (!url) { setMessage('Select a URL to mount.', true); return; }\n"
+"  var entry = findEntry(url);\n"
+"  var mode = entry ? entry.mode : guessMode(url);\n"
+"  var body = 'url=' + encodeURIComponent(url) + '&mode=' + encodeURIComponent(mode);\n"
+"  setMessage('Mounting ' + url + ' ...', false);\n"
+"  fetch('/mount', {\n"
+"    method: 'POST',\n"
+"    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },\n"
+"    body: body\n"
+"  }).then(function (res) {\n"
+"    if (!res.ok) {\n"
+"      return res.text().then(function (text) {\n"
+"        throw new Error(text || ('Mount failed: ' + res.status));\n"
+"      });\n"
+"    }\n"
+"    selectedUrl = url;\n"
+"    config.last_used = url;\n"
+"    renderConfig(url);\n"
+"    return refreshStatus().then(function () {\n"
+"      setMessage('Mounted ' + url + '. Click Save configuration to store last_used.', false);\n"
+"    });\n"
+"  }).catch(function (err) {\n"
+"    setMessage(err.message, true);\n"
+"    refreshStatus();\n"
+"  });\n"
+"}\n"
+"function stopMedia() {\n"
+"  fetch('/stop', { method: 'POST' }).then(function (res) {\n"
+"    if (!res.ok) throw new Error('Unmount failed: ' + res.status);\n"
+"    return refreshStatus().then(function () {\n"
+"      setMessage('Media unmounted.', false);\n"
+"    });\n"
+"  }).catch(function (err) { setMessage(err.message, true); });\n"
+"}\n"
+"document.getElementById('add-url').addEventListener('click', addUrl);\n"
+"document.getElementById('mount-selected').addEventListener('click', mountSelected);\n"
+"document.getElementById('save-config').addEventListener('click', saveConfig);\n"
+"document.getElementById('stop-media').addEventListener('click', stopMedia);\n"
+"document.getElementById('save-edit').addEventListener('click', saveEdit);\n"
+"document.getElementById('cancel-edit').addEventListener('click', cancelEdit);\n"
+"urlInput.addEventListener('keydown', function (ev) {\n"
+"  if (ev.key === 'Enter') { ev.preventDefault(); addUrl(); }\n"
+"});\n"
+"refreshStatus();\n"
+"loadConfig();\n"
+"})();\n";
+
+static void web_send_page(int fd)
+{
+	web_send(fd, 200, "OK", "text/html; charset=utf-8", NULL,
+		 g_page_html, sizeof(g_page_html) - 1);
 }
 
 static void handle_web_client(int fd, struct Session *s,
-			      const struct Options *opt)
+			      struct Options *opt, char *body, size_t body_cap)
 {
-	char method[16], target[1024], body[2048];
+	char method[16], target[1024];
+	size_t body_len = 0;
 	char path[1024];
 	char *q;
 	struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
@@ -1923,7 +2180,7 @@ static void handle_web_client(int fd, struct Session *s,
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-	if (web_read_request(fd, method, target, body) < 0) {
+	if (web_read_request(fd, method, target, body, body_cap, &body_len) < 0) {
 		web_send_text(fd, 400, "Bad Request", "bad request\n");
 		return;
 	}
@@ -1933,7 +2190,71 @@ static void handle_web_client(int fd, struct Session *s,
 		*q++ = '\0';
 
 	if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
-		web_send_page(fd, s, opt);
+		web_send_page(fd);
+	} else if (strcmp(path, "/app.js") == 0) {
+		web_send(fd, 200, "OK", "application/javascript; charset=utf-8",
+			 NULL, g_app_js, sizeof(g_app_js) - 1);
+	} else if (strcmp(path, "/api/config") == 0) {
+		char *json = malloc(CONFIG_STORE_MAX_PAYLOAD + 1);
+		int n;
+
+		if (!json) {
+			web_send_text(fd, 500, "Internal Server Error",
+				      "out of memory\n");
+			return;
+		}
+		if (strcmp(method, "GET") == 0) {
+			n = msd_config_to_json(&opt->config, json,
+					       CONFIG_STORE_MAX_PAYLOAD + 1);
+			if (n < 0) {
+				free(json);
+				web_send_text(fd, 500, "Internal Server Error",
+					      "cannot encode configuration\n");
+				return;
+			}
+			web_send(fd, 200, "OK", "application/json", NULL,
+				 json, (size_t)n);
+		} else if (strcmp(method, "POST") == 0) {
+			struct MsdConfig next;
+
+			msd_config_init(&next);
+			if (msd_config_from_json(&next, body, body_len) < 0) {
+				free(json);
+				msd_config_free(&next);
+				web_send_text(fd, 400, "Bad Request",
+					      "invalid configuration json\n");
+				return;
+			}
+			n = msd_config_to_json(&next, json,
+					       CONFIG_STORE_MAX_PAYLOAD + 1);
+			if (n < 0) {
+				free(json);
+				msd_config_free(&next);
+				web_send_text(fd, 400, "Bad Request",
+					      "configuration is too large\n");
+				return;
+			}
+			if (config_store_save(json, (size_t)n) < 0) {
+				char msg[256];
+				snprintf(msg, sizeof(msg),
+					 "cannot save configuration: %s\n",
+					 strerror(errno));
+				free(json);
+				msd_config_free(&next);
+				web_send_text(fd, 500, "Internal Server Error",
+					      msg);
+				return;
+			}
+			msd_config_free(&opt->config);
+			opt->config = next;
+			log_msg("configuration saved (%d bytes)", n);
+			web_send(fd, 200, "OK", "application/json", NULL,
+				 json, (size_t)n);
+		} else {
+			web_send_text(fd, 405, "Method Not Allowed",
+				      "GET or POST only\n");
+		}
+		free(json);
 	} else if (strcmp(path, "/status") == 0) {
 		char json[4096];
 		char esc_url[2200];
@@ -1982,6 +2303,10 @@ static void handle_web_client(int fd, struct Session *s,
 					      "bad mode parameter\n");
 				return;
 			}
+		} else {
+			/* No mode given: use the mode saved for this image. */
+			disk = strcmp(msd_config_url_mode(&opt->config, url),
+				      "disk") == 0;
 		}
 		if (s->running) {
 			log_msg("replacing mounted media with %s", url);
@@ -1995,6 +2320,8 @@ static void handle_web_client(int fd, struct Session *s,
 			web_send_text(fd, 500, "Internal Server Error", msg);
 			return;
 		}
+		if (msd_config_set_last(&opt->config, url) < 0)
+			opt->config.last_used[0] = '\0';
 		web_send(fd, 303, "See Other", "text/plain; charset=utf-8",
 			 "Location: /\r\n", "", 0);
 	} else if (strcmp(path, "/stop") == 0) {
@@ -2057,6 +2384,8 @@ int main(int argc, char **argv)
 	if (opt.daemonize)
 		daemonize(opt.logfile);
 	session_reset(&session);
+	if (opt.mode == MODE_WEB)
+		load_saved_options(&opt);
 
 	if (opt.mode == MODE_SERVE) {
 		if (session_start(&session, opt.url, &opt,
@@ -2077,15 +2406,23 @@ int main(int argc, char **argv)
 	/* web mode: control server only, media is mounted on demand. */
 	{
 		int listen_fd;
+		char *web_body;
 
 		/* Detach the default RNDIS gadget so the port is free
 		 * for the CD-ROM gadget. */
 		if (ensure_configfs() == 0)
 			gadget_unbind_others(opt.name);
 
-		listen_fd = web_listen(opt.port);
-		if (listen_fd < 0)
+		web_body = malloc(CONFIG_STORE_MAX_PAYLOAD + 1);
+		if (!web_body) {
+			log_msg("out of memory for request buffer");
 			return 1;
+		}
+		listen_fd = web_listen(opt.port);
+		if (listen_fd < 0) {
+			free(web_body);
+			return 1;
+		}
 		log_msg("control server listening on port %d", opt.port);
 		write_pidfile(opt.pidfile);
 
@@ -2112,7 +2449,8 @@ int main(int argc, char **argv)
 				int cfd = accept(listen_fd, NULL, NULL);
 				if (cfd < 0)
 					continue;
-				handle_web_client(cfd, &session, &opt);
+				handle_web_client(cfd, &session, &opt, web_body,
+						  CONFIG_STORE_MAX_PAYLOAD + 1);
 				close(cfd);
 			}
 		}
@@ -2121,6 +2459,8 @@ int main(int argc, char **argv)
 		close(listen_fd);
 		if (opt.pidfile && opt.pidfile[0])
 			unlink(opt.pidfile);
+		free(web_body);
+		msd_config_free(&opt.config);
 	}
 	return 0;
 }

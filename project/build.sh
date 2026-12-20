@@ -2611,7 +2611,8 @@ function build_firmware() {
 			files="${RK_PROJECT_OUTPUT_IMAGE}/userdata.img"
 		else
 			if [ "$LF_TARGET_ROOTFS" = "alpine" ]; then
-				files="${RK_PROJECT_OUTPUT_IMAGE}/rootfs.img"
+				files=("${RK_PROJECT_OUTPUT_IMAGE}/rootfs.img"
+					"${RK_PROJECT_OUTPUT_IMAGE}/userdata.img")
 			else
 				files=("${RK_PROJECT_OUTPUT_IMAGE}/oem.img"
 					"${RK_PROJECT_OUTPUT_IMAGE}/rootfs.img"

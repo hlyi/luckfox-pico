@@ -5,6 +5,7 @@
 
 # UBI and storage volumes
 ubi0:rootfs     /               ubifs   ro,noatime 0 0
+ubi1:userdata   /userdata       ubifs   rw,noatime 0 0
 # ubi2:oem        /oem            ubifs   rw,noatime 0 0
 
 # System mounts
