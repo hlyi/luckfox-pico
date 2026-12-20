@@ -1,8 +1,8 @@
 #!/sbin/openrc-run
 #
 # Start msd_http in web mode: a tiny control server (default port 8080)
-# accepts an image URL and exposes it as a USB CD-ROM. No config file is
-# used, so the read-only firmware image does not need to change.
+# accepts an image URL and exposes it as a USB CD-ROM or disk. Saved URL
+# configuration is loaded from userdata and written only by explicit request.
 #
 
 description="Remote image USB CD-ROM (msd_http)"

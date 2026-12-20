@@ -17,6 +17,8 @@ function change_mode() {
     mkdir -p $RK_PROJECT_PACKAGE_ROOTFS_DIR/lib/modules
     mkdir -p $RK_PROJECT_PACKAGE_ROOTFS_DIR/tmp
     chmod 1777 $RK_PROJECT_PACKAGE_ROOTFS_DIR/tmp
+    mkdir -p $RK_PROJECT_PACKAGE_ROOTFS_DIR/userdata
+    chmod 755 $RK_PROJECT_PACKAGE_ROOTFS_DIR/userdata
     # DHCP writes the DNS config to /run (tmpfs) and /etc/resolv.conf links there.
     rm -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/resolv.conf
     ln -s ../run/resolv.conf $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/resolv.conf

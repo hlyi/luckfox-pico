@@ -23,7 +23,7 @@ all: $(PKG_TARGET)
 remote_msd-build:
 	rm -rf $(PKG_BIN); \
 	mkdir -p $(PKG_BIN)/bin; \
-	$(RK_APP_CROSS)-gcc msd_http.c -o $(PKG_BIN)/bin/msd_http \
+	$(RK_APP_CROSS)-gcc msd_http.c config_store.c msd_config.c -o $(PKG_BIN)/bin/msd_http \
 		$(RK_APP_CFLAGS) $(RK_APP_LDFLAGS) $(RK_APP_OPTS)
 	$(call MAROC_COPY_PKG_TO_APP_OUTPUT, $(RK_APP_OUTPUT), $(PKG_BIN))
 
