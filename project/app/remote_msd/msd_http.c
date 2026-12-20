@@ -6,7 +6,7 @@
  *   2. Serve the URL as a read-only NBD device (/dev/nbd0) by translating
  *      NBD read requests into HTTP Range requests with a small block cache.
  *   3. Point the USB mass storage gadget (configfs) at /dev/nbd0 with
- *      cdrom=1, ro=1 and bind it to the UDC.
+ *      cdrom=1 (CD-ROM) or cdrom=0 (disk), ro=1 and bind it to the UDC.
  *
  * Only plain http:// URLs are supported for now. https:// needs a TLS
  * library on the target.
@@ -1125,7 +1125,7 @@ static void gadget_unbind_others(const char *keep_name)
 }
 
 static int gadget_setup(struct Gadget *g, const char *name,
-			const char *nbd_dev)
+			const char *nbd_dev, int disk)
 {
 	char p[PATH_MAX];
 	char saved[512];
@@ -1168,7 +1168,7 @@ static int gadget_setup(struct Gadget *g, const char *name,
 	if (write_file_str(p, "Luckfox") < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "strings/0x409/product");
-	if (write_file_str(p, "Remote CD-ROM") < 0)
+	if (write_file_str(p, disk ? "Remote USB Disk" : "Remote CD-ROM") < 0)
 		goto fail;
 
 	gadget_path(g, p, sizeof(p), "configs/c.1");
@@ -1178,20 +1178,20 @@ static int gadget_setup(struct Gadget *g, const char *name,
 	if (make_dir(p) < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "configs/c.1/strings/0x409/configuration");
-	if (write_file_str(p, "Remote CD-ROM") < 0)
+	if (write_file_str(p, disk ? "Remote USB Disk" : "Remote CD-ROM") < 0)
 		goto fail;
 
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0");
 	if (make_dir(p) < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0/lun.0/cdrom");
-	if (write_file_str(p, "1") < 0)
+	if (write_file_str(p, disk ? "0" : "1") < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0/lun.0/ro");
 	if (write_file_str(p, "1") < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0/lun.0/removable");
-	if (write_file_str(p, "1") < 0)
+	if (write_file_str(p, disk ? "0" : "1") < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0/lun.0/file");
 	if (write_file_str(p, nbd_dev) < 0)
@@ -1296,6 +1296,7 @@ struct Options {
 	int port;
 	int daemonize;
 	int probe_timeout;
+	int disk;
 };
 
 static void usage(const char *prog)
@@ -1313,6 +1314,7 @@ static void usage(const char *prog)
 		"  --pidfile <path>      Write daemon PID here (default /var/run/msd_http.pid)\n"
 		"  --logfile <path>      Log file when running as daemon\n"
 		"  --connect-timeout <s> Seconds to retry URL probe at startup (default 30)\n"
+		"  --disk                Expose media as a read-only USB disk (default CD-ROM)\n"
 		"  -d, --daemon          Run in the background\n"
 		"  -h, --help            Show this help\n",
 		prog, prog);
@@ -1374,6 +1376,8 @@ static int parse_options(int argc, char **argv, struct Options *o)
 			o->port = atoi(argv[++i]);
 		} else if (strcmp(a, "--connect-timeout") == 0 && i + 1 < argc) {
 			o->probe_timeout = atoi(argv[++i]);
+		} else if (strcmp(a, "--disk") == 0) {
+			o->disk = 1;
 		} else {
 			log_msg("unknown option: %s", a);
 			usage(argv[0]);
@@ -1482,6 +1486,7 @@ struct Session {
 	int do_it_started;
 	int server_started;
 	int running;
+	int disk;
 	long long size;
 	char url[2048];
 };
@@ -1536,7 +1541,7 @@ static void session_stop(struct Session *s)
 }
 
 static int session_start(struct Session *s, const char *url,
-			 const struct Options *o, int retry_timeout)
+			 const struct Options *o, int retry_timeout, int disk)
 {
 	long long size_rounded, sectors;
 
@@ -1545,6 +1550,7 @@ static int session_start(struct Session *s, const char *url,
 		return -1;
 	}
 	session_reset(s);
+	s->disk = disk ? 1 : 0;
 	if (!url || !url[0]) {
 		set_error("URL is empty");
 		return -1;
@@ -1567,11 +1573,21 @@ static int session_start(struct Session *s, const char *url,
 	log_msg("media %s size %lld bytes", url, s->media.size);
 
 	size_rounded = s->media.size & ~511LL;
-	if (size_rounded < 300LL * 2048) {
+	if (s->disk) {
+		if (size_rounded < 512) {
+			set_error("media is too small for a USB disk (need 512 bytes or more)");
+			goto fail;
+		}
+	} else if (size_rounded < 300LL * 2048) {
 		set_error("media is too small for a CD-ROM (need 614400 bytes or more)");
 		goto fail;
 	}
 	sectors = size_rounded / 512;
+	if ((unsigned long long)sectors > (unsigned long long)ULONG_MAX) {
+		set_error("media is too large for 32-bit NBD (%llu bytes max)",
+			  (unsigned long long)ULONG_MAX * 512ULL);
+		goto fail;
+	}
 
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, s->sp) < 0) {
 		set_error("socketpair: %s", strerror(errno));
@@ -1617,7 +1633,7 @@ static int session_start(struct Session *s, const char *url,
 		goto fail;
 	}
 
-	if (gadget_setup(&s->gadget, o->name, o->dev) < 0) {
+	if (gadget_setup(&s->gadget, o->name, o->dev, s->disk) < 0) {
 		char detail[512];
 		snprintf(detail, sizeof(detail), "%s",
 			 g_gadget_err[0] ? g_gadget_err : "unknown error");
@@ -1629,7 +1645,8 @@ static int session_start(struct Session *s, const char *url,
 	snprintf(s->url, sizeof(s->url), "%s", url);
 	s->size = s->media.size;
 	s->running = 1;
-	log_msg("CD-ROM ready on UDC %s (backing %s)", s->gadget.udc, o->dev);
+	log_msg("%s ready on UDC %s (backing %s)",
+		s->disk ? "USB disk" : "CD-ROM", s->gadget.udc, o->dev);
 	return 0;
 
 fail:
@@ -1838,7 +1855,8 @@ static int get_param(const char *str, const char *name, char *out, size_t outsz)
 	return -1;
 }
 
-static void web_send_page(int fd, struct Session *s)
+static void web_send_page(int fd, struct Session *s,
+			  const struct Options *opt)
 {
 	char html[8192];
 	char esc_url[2200];
@@ -1851,17 +1869,17 @@ static void web_send_page(int fd, struct Session *s)
 	n = snprintf(html + off, sizeof(html) - off,
 		     "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
 		     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-		     "<title>Luckfox Remote CD-ROM</title></head><body>"
-		     "<h2>Luckfox Remote CD-ROM</h2>");
+		     "<title>Luckfox Remote Media</title></head><body>"
+		     "<h2>Luckfox Remote Media</h2>");
 	if (n > 0)
 		off += (size_t)n;
 	if (s->running) {
 		html_escape(s->url, esc_url, sizeof(esc_url));
 		n = snprintf(html + off, sizeof(html) - off,
-			     "<p>State: <b>mounted</b><br>URL: %s<br>Size: %lld bytes</p>"
+			     "<p>State: <b>mounted</b><br>Type: %s<br>URL: %s<br>Size: %lld bytes</p>"
 			     "<form method=\"post\" action=\"/stop\">"
 			     "<button type=\"submit\">Unmount</button></form>",
-			     esc_url, s->size);
+			     s->disk ? "USB disk" : "CD-ROM", esc_url, s->size);
 	} else {
 		n = snprintf(html + off, sizeof(html) - off,
 			     "<p>State: <b>idle</b> (no media mounted)</p>");
@@ -1878,12 +1896,17 @@ static void web_send_page(int fd, struct Session *s)
 	n = snprintf(html + off, sizeof(html) - off,
 		     "<h3>Mount image URL</h3>"
 		     "<form method=\"post\" action=\"/mount\">"
+		     "<label><input type=\"radio\" name=\"mode\" value=\"cdrom\"%s> "
+		     "CD-ROM (ISO/UDF)</label> "
+		     "<label><input type=\"radio\" name=\"mode\" value=\"disk\"%s> "
+		     "USB disk (.img)</label><br>"
 		     "<input type=\"text\" name=\"url\" size=\"64\" "
 		     "placeholder=\"http://192.168.1.10/image.iso\" value=\"%s\"> "
 		     "<button type=\"submit\">Mount</button></form>"
 		     "<p>Plain http:// URLs only. Mounting replaces the current media.</p>"
 		     "</body></html>",
-		     esc_url);
+		     opt->disk ? "" : " checked",
+		     opt->disk ? " checked" : "", esc_url);
 	if (n > 0 && off + (size_t)n < sizeof(html))
 		off += (size_t)n;
 	web_send(fd, 200, "OK", "text/html; charset=utf-8", NULL, html, off);
@@ -1910,7 +1933,7 @@ static void handle_web_client(int fd, struct Session *s,
 		*q++ = '\0';
 
 	if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
-		web_send_page(fd, s);
+		web_send_page(fd, s, opt);
 	} else if (strcmp(path, "/status") == 0) {
 		char json[4096];
 		char esc_url[2200];
@@ -1919,8 +1942,9 @@ static void handle_web_client(int fd, struct Session *s,
 		if (s->running) {
 			json_escape(s->url, esc_url, sizeof(esc_url));
 			n = snprintf(json, sizeof(json),
-				     "{\"state\":\"mounted\",\"url\":\"%s\","
-				     "\"size\":%lld}\n", esc_url, s->size);
+				     "{\"state\":\"mounted\",\"mode\":\"%s\","
+				     "\"url\":\"%s\",\"size\":%lld}\n",
+				     s->disk ? "disk" : "cdrom", esc_url, s->size);
 		} else {
 			n = snprintf(json, sizeof(json),
 				     "{\"state\":\"idle\"}\n");
@@ -1931,7 +1955,10 @@ static void handle_web_client(int fd, struct Session *s,
 			 (size_t)n);
 	} else if (strcmp(path, "/mount") == 0) {
 		char url[2048];
+		char mode[16];
 		int have = -1;
+		int have_mode = -1;
+		int disk = opt->disk;
 		if (strcmp(method, "POST") == 0)
 			have = get_param(body, "url", url, sizeof(url));
 		if (have < 0 && q)
@@ -1941,12 +1968,27 @@ static void handle_web_client(int fd, struct Session *s,
 				      "missing url parameter\n");
 			return;
 		}
+		if (strcmp(method, "POST") == 0)
+			have_mode = get_param(body, "mode", mode, sizeof(mode));
+		if (have_mode < 0 && q)
+			have_mode = get_param(q, "mode", mode, sizeof(mode));
+		if (have_mode == 0) {
+			if (strcmp(mode, "disk") == 0)
+				disk = 1;
+			else if (strcmp(mode, "cdrom") == 0)
+				disk = 0;
+			else {
+				web_send_text(fd, 400, "Bad Request",
+					      "bad mode parameter\n");
+				return;
+			}
+		}
 		if (s->running) {
 			log_msg("replacing mounted media with %s", url);
 			session_stop(s);
 		}
 		g_last_error[0] = '\0';
-		if (session_start(s, url, opt, 0) < 0) {
+		if (session_start(s, url, opt, 0, disk) < 0) {
 			char msg[1024];
 			snprintf(msg, sizeof(msg), "%s\n",
 				 g_last_error[0] ? g_last_error : "mount failed");
@@ -2018,7 +2060,7 @@ int main(int argc, char **argv)
 
 	if (opt.mode == MODE_SERVE) {
 		if (session_start(&session, opt.url, &opt,
-				  opt.probe_timeout) < 0) {
+				  opt.probe_timeout, opt.disk) < 0) {
 			log_msg("startup failed");
 			return 1;
 		}
