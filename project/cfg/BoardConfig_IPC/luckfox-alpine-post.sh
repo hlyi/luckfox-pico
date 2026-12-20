@@ -15,6 +15,17 @@ function change_mode() {
     mkdir -p $RK_PROJECT_PACKAGE_ROOTFS_DIR/var/empty
     mkdir -p $RK_PROJECT_PACKAGE_ROOTFS_DIR/var/spool/cron
     mkdir -p $RK_PROJECT_PACKAGE_ROOTFS_DIR/lib/modules
+    mkdir -p $RK_PROJECT_PACKAGE_ROOTFS_DIR/tmp
+    chmod 1777 $RK_PROJECT_PACKAGE_ROOTFS_DIR/tmp
+    # DHCP writes the DNS config to /run (tmpfs) and /etc/resolv.conf links there.
+    rm -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/resolv.conf
+    ln -s ../run/resolv.conf $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/resolv.conf
+    # Rootfs is read-only at boot, so include SSH host keys in the image.
+    for key_type in rsa ecdsa ed25519; do
+        if [ ! -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh/ssh_host_${key_type}_key ]; then
+            ssh-keygen -q -t $key_type -N '' -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh/ssh_host_${key_type}_key
+        fi
+    done
     chmod 755 $RK_PROJECT_PACKAGE_ROOTFS_DIR/var/empty
     rm -rf $RK_PROJECT_PACKAGE_ROOTFS_DIR/var/run
     ln -s ../run $RK_PROJECT_PACKAGE_ROOTFS_DIR/var/run

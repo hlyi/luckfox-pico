@@ -3,8 +3,9 @@
 `msd_http` makes an image served over HTTP appear on the PC as a USB CD-ROM.
 It is built for Luckfox Pico Pro Max (RV1106, Alpine Linux).
 
-The firmware image stays read-only: `msd_http` has no config file. It runs a
-tiny web control server (port 8080) where you enter the image URL.
+The firmware rootfs is read-only: `msd_http` has no config file. It runs a
+tiny web control server (port 8080) where you enter the image URL. Runtime
+files go to tmpfs.
 
 ## How it works
 
@@ -77,6 +78,34 @@ Logs go to `/run/msd_http.log`.
     [--connect-timeout 30] [-d]
 ```
 
+## Read-only rootfs
+
+`/etc/fstab` mounts `ubi0:rootfs` as `ro,noatime`. `msd_http` writes only to
+kernel interfaces (`/sys/kernel/config`, `/dev/nbd0`, `/dev/null`), the PID
+file, and the log file.
+
+Runtime files use tmpfs:
+
+| Path | Use |
+|------|-----|
+| `/run` | tmpfs. Holds `msd_http.pid`, `msd_http.log`, and `resolv.conf`. `/var/run` links to `/run`. |
+| `/tmp` | tmpfs, mode `1777`. |
+| `/etc/resolv.conf` | Symlink to `../run/resolv.conf`. `udhcpc` writes DNS to `/run/resolv.conf` (`RESOLV_CONF` in `/etc/udhcpc/udhcpc.conf`). |
+
+`luckfox-alpine-post.sh` prepares the rootfs for read-only use:
+
+- Creates `/tmp`, `/var/log`, `/var/empty`, `/var/spool/cron`, and `/lib/modules`.
+- Links `/var/run` to `/run` and `/var/spool/cron/crontabs` to `/etc/crontabs`.
+- Links `/etc/resolv.conf` to `/run/resolv.conf`.
+- Generates SSH host keys in `/etc/ssh/ssh_host_*` if they are missing.
+- Clears `/etc/modules`, because the drivers are built in.
+- Installs `/usr/bin/msd_http`.
+
+The log is lost on reboot. All devices built from the same rootfs share the
+same SSH host keys. To make new keys, remove
+`output/out/rootfs_uclibc_rv1106/etc/ssh/ssh_host_*` and run
+`./build.sh firmware`.
+
 ## Build
 
 ```sh
@@ -86,8 +115,10 @@ Logs go to `/run/msd_http.log`.
 ```
 
 The overlay `overlay-luckfox-remote-msd` is added to `RK_POST_OVERLAY` in the
-Alpine Pro Max board config. `luckfox-alpine-post.sh` copies the binary from
-`output/out/app_out/bin/msd_http` into the rootfs `/usr/bin/msd_http`.
+Alpine Pro Max board config. `overlay-luckfox-alpine-spi_nand` holds the
+read-only `fstab`, `inittab`, and `udhcpc.conf`. `luckfox-alpine-post.sh`
+copies the binary from `output/out/app_out/bin/msd_http` into the rootfs
+`/usr/bin/msd_http` and prepares the runtime files.
 
 ## Limits
 
