@@ -1,6 +1,7 @@
-# msd_http - remote media as USB CD-ROM
+# msd_http - remote media as USB CD-ROM or disk
 
-`msd_http` makes an image served over HTTP appear on the PC as a USB CD-ROM.
+`msd_http` makes an image served over HTTP appear on the PC as a read-only
+USB CD-ROM or USB disk.
 It is built for Luckfox Pico Pro Max (RV1106, Alpine Linux).
 
 The firmware rootfs is read-only: `msd_http` has no config file. It runs a
@@ -20,7 +21,8 @@ HTTP server  <-- Range GETs --  msd_http  <-- /dev/nbd0 --  usb gadget  --USB-->
    turned into HTTP Range requests. A small block cache (default 64 KB blocks,
    4 MB total) hides HTTP latency from the USB host.
 4. It configures the USB mass storage gadget in configfs with
-   `lun.0/file=/dev/nbd0`, `cdrom=1`, `ro=1`, and binds it to the UDC.
+   `lun.0/file=/dev/nbd0`, `ro=1`, and `cdrom=1` (CD-ROM) or `cdrom=0`
+   (disk). Then it binds the gadget to the UDC.
 5. The RJ45 port is brought up on `eth0` with DHCP by Alpine networking
    (`/etc/network/interfaces`).
 
@@ -36,25 +38,33 @@ port 8080.
 
 Open `http://<device-ip>:8080/` in a browser:
 
+- Select **CD-ROM** for an ISO/UDF image, or **USB disk** for a raw `.img`
+  image.
 - Enter an image URL and press **Mount**. If media is already mounted, it is
   replaced.
-- Press **Unmount** to remove the CD-ROM from the PC.
+- Press **Unmount** to remove the media from the PC.
 
 HTTP endpoints (also usable with `curl`):
 
 | Method   | Path             | Action                                              |
 |----------|------------------|-----------------------------------------------------|
 | GET      | `/`              | HTML control page                                   |
-| GET      | `/status`        | JSON status (`idle` or `mounted` with URL and size) |
-| POST     | `/mount`         | body `url=<urlencoded image url>`                   |
+| GET      | `/status`        | JSON status (`idle`, or `mounted` with mode, URL, and size) |
+| POST     | `/mount`         | body `url=<urlencoded image url>` and optional `mode=cdrom` or `mode=disk` |
 | GET      | `/mount?url=...` | same as POST (URL-encoded)                          |
 | POST/GET | `/stop`          | unmount and teardown the USB gadget                 |
+
+If `mode` is missing, the server uses `--disk` as its default (normally
+CD-ROM).
 
 Examples:
 
 ```sh
 curl http://192.168.0.10:8080/status
 curl -X POST --data-urlencode "url=http://192.168.1.10/images/ubuntu.iso" \
+     http://192.168.0.10:8080/mount
+curl -X POST -d "mode=disk" \
+     --data-urlencode "url=http://192.168.1.10/images/disk.img" \
      http://192.168.0.10:8080/mount
 curl -X POST http://192.168.0.10:8080/stop
 ```
@@ -75,8 +85,11 @@ Logs go to `/run/msd_http.log`.
 /usr/bin/msd_http serve http://192.168.1.10/images/ubuntu.iso
     [--dev /dev/nbd0] [--name msd] [--chunk-kb 64] [--cache-kb 4096]
     [--pidfile /var/run/msd_http.pid] [--logfile /run/msd_http.log]
-    [--connect-timeout 30] [-d]
+    [--connect-timeout 30] [--disk] [-d]
 ```
+
+Add `--disk` to expose the image as a read-only USB disk instead of a
+CD-ROM. In web mode, `--disk` sets the default selection.
 
 ## Read-only rootfs
 
@@ -129,7 +142,12 @@ copies the binary from `output/out/app_out/bin/msd_http` into the rootfs
   start of the file.
 - Mounting blocks the control server while the URL is probed (up to 20 s
   connect/read timeout per HTTP request).
-- CD-ROM size is limited to about 700 MB by the USB mass storage gadget
-  (2048-byte sectors, 256*60*75 - 1 max).
-- Media smaller than 300 CD sectors (~600 KB) is rejected.
-- The host sees a read-only CD-ROM; writes are rejected with `EROFS`.
+- CD-ROM mode needs an ISO9660 or UDF filesystem. The size is limited to
+  about 700 MB by the USB mass storage gadget (2048-byte sectors,
+  256*60*75 - 1 max). Media smaller than 300 CD sectors (~600 KB) is
+  rejected.
+- USB disk mode exposes the raw bytes with `cdrom=0` and `ro=1`. It supports
+  raw `.img` files with a partition table and images larger than 700 MB. The
+  PC must support the filesystem in the image. On 32-bit ARM, NBD limits the
+  image size to 2 TiB (512-byte blocks).
+- The host sees read-only media; writes are rejected.
