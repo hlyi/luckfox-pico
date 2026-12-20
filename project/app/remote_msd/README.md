@@ -1,0 +1,104 @@
+# msd_http - remote media as USB CD-ROM
+
+`msd_http` makes an image served over HTTP appear on the PC as a USB CD-ROM.
+It is built for Luckfox Pico Pro Max (RV1106, Alpine Linux).
+
+The firmware image stays read-only: `msd_http` has no config file. It runs a
+tiny web control server (port 8080) where you enter the image URL.
+
+## How it works
+
+```
+browser --> control web server (port 8080) --> msd_http session
+HTTP server  <-- Range GETs --  msd_http  <-- /dev/nbd0 --  usb gadget  --USB-->  PC
+```
+
+1. The control server accepts a URL from the web page (`POST /mount`).
+2. `msd_http` asks the URL for the media size (`HEAD`, or `Range: bytes=0-0`).
+3. It serves the URL as a read-only NBD device (`/dev/nbd0`). NBD reads are
+   turned into HTTP Range requests. A small block cache (default 64 KB blocks,
+   4 MB total) hides HTTP latency from the USB host.
+4. It configures the USB mass storage gadget in configfs with
+   `lun.0/file=/dev/nbd0`, `cdrom=1`, `ro=1`, and binds it to the UDC.
+5. The RJ45 port is brought up on `eth0` with DHCP by Alpine networking
+   (`/etc/network/interfaces`).
+
+Kernel options used in `luckfox_rv1106_linux_defconfig`:
+`CONFIG_BLK_DEV_NBD=y`, `CONFIG_USB_CONFIGFS=y`,
+`CONFIG_USB_CONFIGFS_MASS_STORAGE=y`, `CONFIG_CONFIGFS_FS` (selected by
+`USB_LIBCOMPOSITE`). RNDIS is disabled.
+
+## Control web server
+
+At boot, the OpenRC service `/etc/init.d/msdhttp` starts `msd_http web` on
+port 8080.
+
+Open `http://<device-ip>:8080/` in a browser:
+
+- Enter an image URL and press **Mount**. If media is already mounted, it is
+  replaced.
+- Press **Unmount** to remove the CD-ROM from the PC.
+
+HTTP endpoints (also usable with `curl`):
+
+| Method   | Path             | Action                                              |
+|----------|------------------|-----------------------------------------------------|
+| GET      | `/`              | HTML control page                                   |
+| GET      | `/status`        | JSON status (`idle` or `mounted` with URL and size) |
+| POST     | `/mount`         | body `url=<urlencoded image url>`                   |
+| GET      | `/mount?url=...` | same as POST (URL-encoded)                          |
+| POST/GET | `/stop`          | unmount and teardown the USB gadget                 |
+
+Examples:
+
+```sh
+curl http://192.168.0.10:8080/status
+curl -X POST --data-urlencode "url=http://192.168.1.10/images/ubuntu.iso" \
+     http://192.168.0.10:8080/mount
+curl -X POST http://192.168.0.10:8080/stop
+```
+
+On the board:
+
+```sh
+/etc/init.d/msdhttp start    # start control server (also runs at boot)
+/etc/init.d/msdhttp stop
+/etc/init.d/msdhttp status
+```
+
+Logs go to `/run/msd_http.log`.
+
+### One-shot mode (no web server)
+
+```sh
+/usr/bin/msd_http serve http://192.168.1.10/images/ubuntu.iso
+    [--dev /dev/nbd0] [--name msd] [--chunk-kb 64] [--cache-kb 4096]
+    [--pidfile /var/run/msd_http.pid] [--logfile /run/msd_http.log]
+    [--connect-timeout 30] [-d]
+```
+
+## Build
+
+```sh
+# Board config: BoardConfig-SPI_NAND-Alpine-RV1106_Luckfox_Pico_Pro_Max-IPC.mk
+./build.sh app       # builds project/app/remote_msd -> /usr/bin/msd_http (static)
+./build.sh firmware  # adds the overlay and installs msd_http into the rootfs
+```
+
+The overlay `overlay-luckfox-remote-msd` is added to `RK_POST_OVERLAY` in the
+Alpine Pro Max board config. `luckfox-alpine-post.sh` copies the binary from
+`output/out/app_out/bin/msd_http` into the rootfs `/usr/bin/msd_http`.
+
+## Limits
+
+- Only `http://` URLs are supported; `https://` needs a TLS library.
+- The control server has no login/password. Use it on a trusted LAN only.
+- The HTTP server must support `Range` requests for efficient streaming. A
+  server that ignores `Range` still works, but each read downloads from the
+  start of the file.
+- Mounting blocks the control server while the URL is probed (up to 20 s
+  connect/read timeout per HTTP request).
+- CD-ROM size is limited to about 700 MB by the USB mass storage gadget
+  (2048-byte sectors, 256*60*75 - 1 max).
+- Media smaller than 300 CD sectors (~600 KB) is rejected.
+- The host sees a read-only CD-ROM; writes are rejected with `EROFS`.

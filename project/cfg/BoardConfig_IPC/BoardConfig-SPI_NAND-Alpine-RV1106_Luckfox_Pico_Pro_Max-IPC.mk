@@ -8,7 +8,7 @@ export LF_ORIGIN_BOARD_CONFIG=BoardConfig-SPI_NAND-Alpine-RV1106_Luckfox_Pico_Pr
 export RK_CHIP=rv1106
 
 # app config
-#export RK_APP_TYPE=RKIPC_RV1106
+export RK_APP_TYPE=REMOTE_MSD
 
 # Config CMA size in environment
 export RK_BOOTARGS_CMA_SIZE="1M"
@@ -122,7 +122,7 @@ export RK_ENABLE_ROCKCHIP_TEST=y
 
 # declare overlay directory
 #export RK_POST_OVERLAY="overlay-luckfox-config overlay-luckfox-alpine-config overlay-luckfox-alpine-max"
-export RK_POST_OVERLAY="overlay-luckfox-config overlay-luckfox-alpine-spi_nand"
+export RK_POST_OVERLAY="overlay-luckfox-config overlay-luckfox-alpine-spi_nand overlay-luckfox-remote-msd"
 
 # Configure custom image directory
 #export RK_CUSTOM_ROOTFS=../sysdrv/custom_rootfs/alpine.tar.gz
