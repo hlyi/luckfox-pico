@@ -7,7 +7,7 @@
 #}
 
 function change_mode() {
-    for f in etc/init.d/ubiattach etc/init.d/networking etc/init.d/time-sync etc/local.d/crond.start usr/bin/iomux etc/init.d/msdhttp usr/libexec/network-config usr/libexec/time-sync usr/sbin/netconfig etc/network/if-up.d/resolv-conf; do
+    for f in etc/init.d/ubiattach etc/init.d/networking etc/init.d/time-sync etc/local.d/crond.start usr/bin/iomux etc/init.d/msdhttp usr/libexec/network-config usr/libexec/time-sync usr/libexec/sd-automount usr/sbin/netconfig etc/network/if-up.d/resolv-conf; do
         [ -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/$f ] && chmod +x $RK_PROJECT_PACKAGE_ROOTFS_DIR/$f
     done
     # Alpine base tar omits /var; create dirs needed by sshd, crond, msd_http.
@@ -19,6 +19,8 @@ function change_mode() {
     chmod 1777 $RK_PROJECT_PACKAGE_ROOTFS_DIR/tmp
     mkdir -p $RK_PROJECT_PACKAGE_ROOTFS_DIR/userdata
     chmod 755 $RK_PROJECT_PACKAGE_ROOTFS_DIR/userdata
+    mkdir -p $RK_PROJECT_PACKAGE_ROOTFS_DIR/mnt/sdcard
+    chmod 755 $RK_PROJECT_PACKAGE_ROOTFS_DIR/mnt/sdcard
     # DHCP writes the DNS config to /run (tmpfs) and /etc/resolv.conf links there.
     rm -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/resolv.conf
     ln -s ../run/resolv.conf $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/resolv.conf

@@ -1,0 +1,2 @@
+# Wait for /proc, /sys, and /dev before udev starts.
+rc_need="procfs"

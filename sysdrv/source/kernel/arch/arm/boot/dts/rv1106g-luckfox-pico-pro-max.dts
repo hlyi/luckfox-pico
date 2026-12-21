@@ -51,7 +51,7 @@
 
 /**********SDMMC**********/
 &sdmmc {
-	max-freqency = <50000000>;
+	max-frequency = <50000000>;
 	no-mmc;
 	bus-width = <4>;
 	cap-mmc-highspeed;
@@ -60,7 +60,6 @@
 
 	//sdio
 	cap-sdio-irq;
-	non-removable;
 	no-1-8-v;
 	supports-sdio;
 
