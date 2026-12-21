@@ -1,0 +1,5 @@
+# Auto-mount SD card partitions (and unpartitioned SD cards) read-only at
+# /mnt/sdcard. The helper script checks the filesystem type and only handles
+# mmc devices that report type "SD", so internal eMMC and NBD are not touched.
+SUBSYSTEM=="block", KERNEL=="mmcblk*", ATTRS{type}=="SD", ACTION=="add", RUN+="/usr/libexec/sd-automount add %k"
+SUBSYSTEM=="block", KERNEL=="mmcblk*", ACTION=="remove", RUN+="/usr/libexec/sd-automount remove %k"

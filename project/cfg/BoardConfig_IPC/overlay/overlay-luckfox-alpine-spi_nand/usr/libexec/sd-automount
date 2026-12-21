@@ -1,0 +1,82 @@
+#!/bin/sh
+# Auto-mount an SD card read-only at /mnt/sdcard and unmount it on removal.
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+MOUNT_POINT="/mnt/sdcard"
+STATE_FILE="/run/sdcard-mount.dev"
+LOG_FILE="/run/sd-automount.log"
+
+log() {
+	echo "$(/bin/date '+%Y-%m-%d %H:%M:%S') sd-automount: $*" >> "$LOG_FILE" 2>/dev/null
+}
+
+mounted_on_target() {
+	grep -q " $MOUNT_POINT " /proc/mounts 2>/dev/null
+}
+
+device_is_mounted() {
+	awk -v dev="/dev/$1" '$1 == dev { found = 1 } END { exit !found }' /proc/mounts 2>/dev/null
+}
+
+action="$1"
+dev="$2"
+
+case "$action" in
+add)
+	[ -n "$dev" ] || exit 0
+	case "$dev" in
+		mmcblk*) ;;
+		*) exit 0 ;;
+	esac
+
+	if device_is_mounted "$dev"; then
+		log "$dev is already mounted"
+		exit 0
+	fi
+	if mounted_on_target; then
+		log "$MOUNT_POINT is already mounted; skip $dev"
+		exit 0
+	fi
+
+	fstype=$(/sbin/blkid -p -o value -s TYPE "/dev/$dev" 2>/dev/null | head -n 1)
+	[ -n "$fstype" ] || exit 0
+
+	case "$fstype" in
+		vfat|exfat)
+			mount_type="$fstype"
+			;;
+		ext2|ext3|ext4)
+			mount_type="ext4"
+			;;
+		*)
+			log "unsupported filesystem $fstype on $dev"
+			exit 0
+			;;
+	esac
+
+	[ -d "$MOUNT_POINT" ] || mkdir -p "$MOUNT_POINT" 2>/dev/null
+	if /bin/mount -t "$mount_type" -o ro,noatime,nosuid,nodev "/dev/$dev" "$MOUNT_POINT" >> "$LOG_FILE" 2>&1; then
+		echo "$dev" > "$STATE_FILE"
+		log "mounted /dev/$dev ($fstype) read-only on $MOUNT_POINT"
+	else
+		log "failed to mount /dev/$dev ($fstype) on $MOUNT_POINT"
+	fi
+	;;
+remove)
+	[ -n "$dev" ] || exit 0
+	[ -f "$STATE_FILE" ] || exit 0
+	mounted_dev=$(cat "$STATE_FILE" 2>/dev/null)
+	[ -n "$mounted_dev" ] || exit 0
+
+	base_dev="${mounted_dev%p*}"
+	if [ "$dev" != "$mounted_dev" ] && [ "$dev" != "$base_dev" ]; then
+		exit 0
+	fi
+
+	if mounted_on_target; then
+		/bin/umount -l "$MOUNT_POINT" >> "$LOG_FILE" 2>&1 || true
+		log "unmounted $MOUNT_POINT after removal of $dev"
+	fi
+	rm -f "$STATE_FILE"
+	;;
+esac
