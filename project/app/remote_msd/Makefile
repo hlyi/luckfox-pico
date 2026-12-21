@@ -45,5 +45,5 @@ distclean: clean
 info:
 	@echo -e "$(C_YELLOW)----------------------------------------------------------------------$(C_NORMAL)"
 	@echo -e "PKG_NAME=$(PKG_NAME)"
-	@echo -e "Builds msd_http: HTTP/HTTPS URL backed USB CD-ROM (NBD + configfs gadget)"
+	@echo -e "Builds msd_http: HTTP/HTTPS/file URL backed USB CD-ROM (NBD + configfs gadget)"
 	@echo -e "$(C_YELLOW)----------------------------------------------------------------------$(C_NORMAL)"

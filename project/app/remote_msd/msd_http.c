@@ -1,15 +1,16 @@
 /*
- * msd_http - expose media stored at an HTTP or HTTPS URL as a USB CD-ROM.
+ * msd_http - expose media stored at an HTTP(S) URL or local file as a USB CD-ROM.
  *
  * Flow:
- *   1. Probe the URL for its size (HTTP HEAD, or Range: bytes=0-0).
- *   2. Serve the URL as a read-only NBD device (/dev/nbd0) by translating
- *      NBD read requests into HTTP Range requests with a small block cache.
+ *   1. Probe the URL for its size (HTTP HEAD, or Range: bytes=0-0), or stat
+ *      the local file for file:// URLs.
+ *   2. Serve the URL as a read-only NBD device (/dev/nbd0). HTTP(S) reads use
+ *      Range requests with a small block cache; file:// reads use pread().
  *   3. Point the USB mass storage gadget (configfs) at /dev/nbd0 with
  *      cdrom=1 (CD-ROM) or cdrom=0 (disk), ro=1 and bind it to the UDC.
  *
- * Both http:// and https:// URLs are supported. HTTPS verifies the server
- * certificate and host name against the system CA bundle.
+ * http://, https://, and file:// URLs are supported. HTTPS verifies the
+ * server certificate and host name against the system CA bundle.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -94,8 +95,56 @@ struct Url {
 	char host[256];
 	int port;
 	int https;
+	int local;
 	char path[1024];
 };
+
+static int parse_file_path(const char *s, struct Url *u)
+{
+	const char *p = s + 7; /* after file:// */
+	size_t i, j = 0;
+
+	if (*p != '/') {
+		if (strncasecmp(p, "localhost/", 10) == 0)
+			p += 9; /* leave the slash before the path */
+		else {
+			log_msg("file:// URL must be file:///absolute/path: %s", s);
+			return -1;
+		}
+	}
+	for (i = 0; p[i]; i++) {
+		int ch = (unsigned char)p[i];
+		if (ch == '%') {
+			char hex[3];
+			if (!p[i + 1] || !p[i + 2] ||
+			    !isxdigit((unsigned char)p[i + 1]) ||
+			    !isxdigit((unsigned char)p[i + 2])) {
+				log_msg("bad percent escape in file URL");
+				return -1;
+			}
+			hex[0] = p[i + 1];
+			hex[1] = p[i + 2];
+			hex[2] = '\0';
+			ch = (int)strtol(hex, NULL, 16);
+			i += 2;
+		}
+		if (ch == 0 || ch < 0x20 || ch == 0x7f) {
+			log_msg("bad character in file URL path");
+			return -1;
+		}
+		if (j + 1 >= sizeof(u->path)) {
+			log_msg("file URL path too long");
+			return -1;
+		}
+		u->path[j++] = (char)ch;
+	}
+	u->path[j] = '\0';
+	if (u->path[0] != '/' || u->path[1] == '\0') {
+		log_msg("file:// URL needs a file path");
+		return -1;
+	}
+	return 0;
+}
 
 static int parse_url(const char *s, struct Url *u)
 {
@@ -115,9 +164,13 @@ static int parse_url(const char *s, struct Url *u)
 	}
 	memcpy(u->scheme, s, n);
 	u->scheme[n] = '\0';
+	if (strcasecmp(u->scheme, "file") == 0) {
+		u->local = 1;
+		return parse_file_path(s, u);
+	}
 	if (strcasecmp(u->scheme, "http") != 0 &&
 	    strcasecmp(u->scheme, "https") != 0) {
-		log_msg("only http:// and https:// URLs are supported, got %s://",
+		log_msg("only http://, https://, and file:// URLs are supported, got %s://",
 			u->scheme);
 		return -1;
 	}
@@ -890,6 +943,7 @@ struct CacheSlot {
 struct Media {
 	struct Url url;
 	struct Conn conn;
+	int local_fd;
 	long long size;
 	size_t chunk; /* bytes per cached block */
 	int slots;
@@ -900,10 +954,15 @@ struct Media {
 static void media_free(struct Media *m)
 {
 	int i;
+	if (m->local_fd >= 0) {
+		close(m->local_fd);
+		m->local_fd = -1;
+	}
 	if (m->cache) {
 		for (i = 0; i < m->slots; i++)
 			free(m->cache[i].data);
 		free(m->cache);
+		m->cache = NULL;
 	}
 	conn_close(&m->conn);
 }
@@ -915,6 +974,7 @@ static int media_init(struct Media *m, const char *url, size_t chunk_kb,
 	int i;
 
 	memset(m, 0, sizeof(*m));
+	m->local_fd = -1;
 	conn_init(&m->conn);
 	if (parse_url(url, &m->url) < 0) {
 		if (!g_media_error[0])
@@ -927,6 +987,42 @@ static int media_init(struct Media *m, const char *url, size_t chunk_kb,
 	m->slots = (int)((cache_kb * 1024) / m->chunk);
 	if (m->slots < 2)
 		m->slots = 2;
+
+	if (m->url.local) {
+		struct stat st;
+		int fd = open(m->url.path, O_RDONLY);
+		if (fd < 0) {
+			log_msg("cannot open local file %s: %s",
+				m->url.path, strerror(errno));
+			set_media_error("cannot open file %s: %s",
+					m->url.path, strerror(errno));
+			return -1;
+		}
+		if (fstat(fd, &st) < 0) {
+			log_msg("cannot stat local file %s: %s",
+				m->url.path, strerror(errno));
+			set_media_error("cannot stat file %s: %s",
+					m->url.path, strerror(errno));
+			close(fd);
+			return -1;
+		}
+		if (!S_ISREG(st.st_mode)) {
+			log_msg("local path is not a regular file: %s",
+				m->url.path);
+			set_media_error("not a regular file: %s", m->url.path);
+			close(fd);
+			return -1;
+		}
+		if (st.st_size <= 0) {
+			log_msg("local file is empty: %s", m->url.path);
+			set_media_error("local file is empty: %s", m->url.path);
+			close(fd);
+			return -1;
+		}
+		m->local_fd = fd;
+		m->size = (long long)st.st_size;
+		return 0;
+	}
 
 	if (http_probe_size(&m->url, &m->conn, &size) < 0)
 		return -1;
@@ -999,6 +1095,25 @@ static int media_read_block(struct Media *m, long long block,
 static int media_read(struct Media *m, long long off, unsigned char *buf,
 		      size_t len)
 {
+	if (m->local_fd >= 0) {
+		if (off < 0 || off > m->size ||
+		    (unsigned long long)len > (unsigned long long)(m->size - off))
+			return -1;
+		while (len > 0) {
+			ssize_t n = pread(m->local_fd, buf, len, (off_t)off);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				return -1;
+			}
+			if (n == 0)
+				return -1;
+			buf += n;
+			off += n;
+			len -= (size_t)n;
+		}
+		return 0;
+	}
 	while (len > 0) {
 		long long block = off / (long long)m->chunk;
 		size_t intrab = (size_t)(off % (long long)m->chunk);
@@ -1576,7 +1691,7 @@ static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage:\n"
-		"  %s serve <url> [options]        serve one http:// or https:// URL (no web server)\n"
+		"  %s serve <url> [options]        serve one http://, https://, or file:// URL (no web server)\n"
 		"  %s web [options]                run the control web server\n"
 		"Options:\n"
 		"  --dev <path>          NBD device to use (default /dev/nbd0)\n"
@@ -1695,6 +1810,9 @@ static int probe_with_retry(struct Media *m, const char *url,
 	int waited = 0;
 	int first = 1;
 
+	if (strncasecmp(url, "file://", 7) == 0)
+		return media_init(m, url, chunk_kb, cache_kb);
+
 	for (;;) {
 		if (media_init(m, url, chunk_kb, cache_kb) == 0)
 			return 0;
@@ -1801,6 +1919,7 @@ static void session_reset(struct Session *s)
 	memset(s, 0, sizeof(*s));
 	s->sp[0] = s->sp[1] = -1;
 	s->nbd_fd = -1;
+	s->media.local_fd = -1;
 	conn_init(&s->media.conn);
 }
 
@@ -2156,7 +2275,7 @@ static const char g_page_html[] =
 "<div id=\"edit-box\" style=\"display:none\">"
 "<h3>Edit URL</h3>"
 "<p><input id=\"edit-name\" type=\"text\" placeholder=\"Name\"></p>"
-"<p><input id=\"edit-url\" type=\"text\" placeholder=\"https://192.168.1.10/image.iso\"></p>"
+"<p><input id=\"edit-url\" type=\"text\" placeholder=\"https://192.168.1.10/image.iso or file:///mnt/sdcard/image.iso\"></p>"
 "<p><label>Mode <select id=\"edit-mode\">"
 "<option value=\"cdrom\">CD-ROM</option>"
 "<option value=\"disk\">USB disk</option>"
@@ -2166,7 +2285,7 @@ static const char g_page_html[] =
 "</div>"
 "<h3>Add URL</h3>"
 "<p><input id=\"new-name\" type=\"text\" placeholder=\"Name, for example Ubuntu ISO\"></p>"
-"<p><input id=\"new-url\" type=\"text\" placeholder=\"https://192.168.1.10/image.iso\"></p>"
+"<p><input id=\"new-url\" type=\"text\" placeholder=\"https://192.168.1.10/image.iso or file:///mnt/sdcard/image.iso\"></p>"
 "<p><label>Mode <select id=\"new-mode\">"
 "<option value=\"\">Auto (from file type)</option>"
 "<option value=\"cdrom\">CD-ROM</option>"
@@ -2320,7 +2439,7 @@ static const char g_app_js[] =
 "  var name = nameInput.value.trim();\n"
 "  var url = urlInput.value.trim();\n"
 "  if (!name) { setMessage('Enter a name for the URL.', true); return; }\n"
-"  if (!/^https?:\\/\\//i.test(url)) { setMessage('URL must start with http:// or https://', true); return; }\n"
+"  if (!/^(?:https?|file):\\/\\//i.test(url)) { setMessage('URL must start with http://, https://, or file://', true); return; }\n"
 "  if (/\\s/.test(url)) { setMessage('URL must not contain spaces.', true); return; }\n"
 "  if (findEntry(url)) { setMessage('This URL is already in the list.', true); return; }\n"
 "  var mode = newMode.value || guessMode(url);\n"
@@ -2350,7 +2469,7 @@ static const char g_app_js[] =
 "  var url = editUrl.value.trim();\n"
 "  var mode = editMode.value === 'disk' ? 'disk' : 'cdrom';\n"
 "  if (!name) { setMessage('Enter a name for the URL.', true); return; }\n"
-"  if (!/^https?:\\/\\//i.test(url)) { setMessage('URL must start with http:// or https://', true); return; }\n"
+"  if (!/^(?:https?|file):\\/\\//i.test(url)) { setMessage('URL must start with http://, https://, or file://', true); return; }\n"
 "  if (/\\s/.test(url)) { setMessage('URL must not contain spaces.', true); return; }\n"
 "  if (url !== editingUrl && findEntry(url)) { setMessage('This URL is already in the list.', true); return; }\n"
 "  var oldUrl = entry.url;\n"
