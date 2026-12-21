@@ -7,7 +7,7 @@
 #}
 
 function change_mode() {
-    for f in etc/init.d/ubiattach etc/local.d/crond.start usr/bin/iomux etc/init.d/msdhttp; do
+    for f in etc/init.d/ubiattach etc/init.d/networking etc/init.d/time-sync etc/local.d/crond.start usr/bin/iomux etc/init.d/msdhttp usr/libexec/network-config usr/libexec/time-sync usr/sbin/netconfig etc/network/if-up.d/resolv-conf; do
         [ -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/$f ] && chmod +x $RK_PROJECT_PACKAGE_ROOTFS_DIR/$f
     done
     # Alpine base tar omits /var; create dirs needed by sshd, crond, msd_http.

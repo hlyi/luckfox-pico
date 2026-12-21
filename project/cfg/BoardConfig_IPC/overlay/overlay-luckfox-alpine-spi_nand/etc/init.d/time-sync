@@ -1,0 +1,33 @@
+#!/sbin/openrc-run
+
+description="NTP time sync (fast retry until synced, then every 6 hours)"
+
+command="/usr/libexec/time-sync"
+pidfile="/run/time-sync.pid"
+logfile="/run/time-sync.log"
+
+depend() {
+    need localmount
+    after networking
+}
+
+start() {
+    ebegin "Starting NTP time sync"
+    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
+        eend 0
+        return 0
+    fi
+    rm -f "$pidfile"
+    start-stop-daemon --start --background --make-pidfile \
+        --pidfile "$pidfile" --exec "$command"
+    eend $?
+}
+
+stop() {
+    ebegin "Stopping NTP time sync"
+    if [ -f "$pidfile" ]; then
+        start-stop-daemon --stop --pidfile "$pidfile" --retry TERM/5/KILL/5
+    fi
+    rm -f "$pidfile"
+    eend 0
+}

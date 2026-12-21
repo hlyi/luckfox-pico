@@ -1,3 +1,5 @@
+# Default DHCP configuration for eth0.
+# To use a static address, run netconfig (see README).
 # -b: background if no lease. ifupdown-ng already passes -b.
 # -T 1 -t 1: make the first attempt end quickly so boot does not wait for link.
 # -A 1: retry quickly in the background after link-up.

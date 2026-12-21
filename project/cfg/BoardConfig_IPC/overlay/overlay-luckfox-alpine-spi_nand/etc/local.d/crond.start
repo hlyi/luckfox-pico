@@ -1,23 +1,4 @@
 #!/bin/sh
 
-# Start the cron daemon
+# Start the cron daemon. NTP time sync runs in /etc/init.d/time-sync.
 crond
-
-# Do not block boot: wait for DHCP and sync time in the background.
-(
-    # Maximum wait time in seconds
-    MAX_WAIT=30
-    i=0
-
-    # Wait for the eth0 interface to get an IP address, but no more than MAX_WAIT seconds
-    while ! ip a show eth0 | grep -q 'inet '; do
-        sleep 1
-        i=$((i + 1))
-        if [ "$i" -ge "$MAX_WAIT" ]; then
-            break
-        fi
-    done
-
-    # Synchronize system time with NTP server
-    ntpd -q && hwclock -w || (hwclock -r && hwclock -s)
-) </dev/null >/dev/null 2>&1 &
