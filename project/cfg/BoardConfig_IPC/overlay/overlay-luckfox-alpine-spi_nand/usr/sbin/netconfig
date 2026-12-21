@@ -1,0 +1,134 @@
+#!/bin/sh
+# Save the network mode and static IPv4 settings to /userdata/network.conf.
+
+CONF="${NETWORK_CONF:-/userdata/network.conf}"
+DEFAULT_DNS="8.8.8.8 8.8.4.4"
+
+usage() {
+    cat <<EOF
+Usage:
+  netconfig show
+  netconfig dhcp
+  netconfig static <address/cidr> <gateway|-> [dns ...]
+
+Examples:
+  netconfig static 192.168.1.50/24 192.168.1.1 192.168.1.1 1.1.1.1
+  netconfig static 192.168.1.50/24 -
+  netconfig dhcp
+
+Settings are stored in $CONF.
+If DNS is omitted, $DEFAULT_DNS is used.
+Apply with: reboot
+EOF
+}
+
+valid_address() {
+    case "$1" in
+        ''|*[!0-9./]*) return 1 ;;
+    esac
+    case "$1" in
+        */*/*) return 1 ;;
+        */*) ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+valid_ipv4() {
+    case "$1" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+    return 0
+}
+
+valid_dns() {
+    for ns in $1; do
+        case "$ns" in
+            ''|*[!0-9a-fA-F:.]*) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+save_and_prepare() {
+    if [ -x /usr/libexec/network-config ]; then
+        NETWORK_CONF="$CONF" /usr/libexec/network-config
+    fi
+}
+
+apply_note() {
+    echo "Saved configuration to $CONF"
+    echo "Run 'reboot' or 'rc-service networking restart' to apply it."
+    echo "A network restart may drop your SSH session."
+}
+
+umask 022
+
+case "$1" in
+    show)
+        if [ -r "$CONF" ]; then
+            cat "$CONF"
+        else
+            echo "mode=dhcp (default, no $CONF)"
+        fi
+        ;;
+    dhcp)
+        dir=${CONF%/*}
+        [ -n "$dir" ] || dir=/
+        mkdir -p "$dir" || exit 1
+        tmp="${CONF}.tmp.$$"
+        printf 'mode=dhcp\n' > "$tmp" || exit 1
+        sync
+        mv -f "$tmp" "$CONF" || { rm -f "$tmp"; exit 1; }
+        sync
+        save_and_prepare
+        apply_note
+        ;;
+    static)
+        [ $# -ge 3 ] || { usage >&2; exit 1; }
+        address=$2
+        gateway=$3
+        shift 3
+        dns="$*"
+        case "$gateway" in
+            -|none|NONE) gateway= ;;
+        esac
+        [ -n "$dns" ] || dns="$DEFAULT_DNS"
+        if ! valid_address "$address"; then
+            echo "netconfig: invalid address '$address' (use IPv4/prefix, for example 192.168.1.50/24)" >&2
+            exit 1
+        fi
+        if [ -n "$gateway" ] && ! valid_ipv4 "$gateway"; then
+            echo "netconfig: invalid gateway '$gateway'" >&2
+            exit 1
+        fi
+        if ! valid_dns "$dns"; then
+            echo "netconfig: invalid DNS list '$dns'" >&2
+            exit 1
+        fi
+        dir=${CONF%/*}
+        [ -n "$dir" ] || dir=/
+        mkdir -p "$dir" || exit 1
+        tmp="${CONF}.tmp.$$"
+        {
+            echo "# Written by netconfig"
+            echo "mode=static"
+            echo "address=$address"
+            [ -n "$gateway" ] && echo "gateway=$gateway"
+            echo "dns=\"$dns\""
+        } > "$tmp" || exit 1
+        sync
+        mv -f "$tmp" "$CONF" || { rm -f "$tmp"; exit 1; }
+        sync
+        save_and_prepare
+        apply_note
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+esac
+exit 0

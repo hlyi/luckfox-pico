@@ -1,0 +1,70 @@
+#!/bin/sh
+# Retry NTP every few seconds until the clock is set.
+# After a successful sync, wait several hours before the next sync.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+FAST="${TIME_SYNC_FAST:-5}"
+SLOW="${TIME_SYNC_SLOW:-21600}"
+ATTEMPT_TIMEOUT="${TIME_SYNC_ATTEMPT_TIMEOUT:-15}"
+LOG="${TIME_SYNC_LOG:-/run/time-sync.log}"
+IP_CMD="${TIME_SYNC_IP:-/sbin/ip}"
+NTPD="${TIME_SYNC_NTPD:-/usr/sbin/ntpd}"
+TIMEOUT_CMD="${TIME_SYNC_TIMEOUT:-/usr/bin/timeout}"
+HWCLOCK="${TIME_SYNC_HWCLOCK:-/sbin/hwclock}"
+RESOLV="${TIME_SYNC_RESOLV:-/run/resolv.conf}"
+
+logdir=${LOG%/*}
+[ -n "$logdir" ] || logdir=/
+mkdir -p "$logdir" 2>/dev/null || true
+exec >>"$LOG" 2>&1
+
+say() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $*"
+}
+
+sleep_pid=
+on_term() {
+    [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
+    exit 0
+}
+trap on_term TERM INT
+
+network_ready() {
+    $IP_CMD -4 addr show dev eth0 2>/dev/null | grep -q 'inet ' || return 1
+    grep -q '^nameserver ' "$RESOLV" 2>/dev/null || return 1
+    return 0
+}
+
+wait_delay() {
+    sleep "$1" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null
+    sleep_pid=
+}
+
+say "time sync started (retry=${FAST}s, resync=${SLOW}s)"
+state=
+while :; do
+    if network_ready; then
+        # -n keeps BusyBox ntpd in the foreground so its return status is real.
+        if $TIMEOUT_CMD "$ATTEMPT_TIMEOUT" "$NTPD" -q -n; then
+            $HWCLOCK -w >/dev/null 2>&1 || true
+            say "time synced: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+            state=synced
+            delay=$SLOW
+        else
+            if [ "$state" != failing ]; then
+                say "NTP sync failed or timed out; retrying every ${FAST}s"
+                state=failing
+            fi
+            delay=$FAST
+        fi
+    else
+        if [ "$state" != waiting ]; then
+            say "waiting for eth0 IPv4 address and DNS; retrying every ${FAST}s"
+            state=waiting
+        fi
+        delay=$FAST
+    fi
+    wait_delay "$delay"
+done

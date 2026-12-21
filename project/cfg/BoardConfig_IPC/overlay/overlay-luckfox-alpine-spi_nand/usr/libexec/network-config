@@ -1,0 +1,119 @@
+#!/bin/sh
+# Build an optional static configuration in /run/network.interfaces from
+# /userdata/network.conf. The default DHCP configuration in
+# /etc/network/interfaces is not changed.
+
+CONF="${NETWORK_CONF:-/userdata/network.conf}"
+OUT="${NETWORK_INTERFACES:-/run/network.interfaces}"
+LOG="${NETWORK_CONFIG_LOG:-/run/network-config.log}"
+DEFAULT_DNS="8.8.8.8 8.8.4.4"
+
+log() {
+    echo "network-config: $*" >&2
+    printf '%s\n' "network-config: $*" >> "$LOG" 2>/dev/null || true
+}
+
+trim() {
+    printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+valid_address() {
+    case "$1" in
+        ''|*[!0-9./]*) return 1 ;;
+    esac
+    case "$1" in
+        */*/*) return 1 ;;
+        */*) ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+valid_ipv4() {
+    case "$1" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+    return 0
+}
+
+valid_dns() {
+    for ns in $1; do
+        case "$ns" in
+            ''|*[!0-9a-fA-F:.]*) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+mode=dhcp
+address=
+gateway=
+dns=
+
+if [ -r "$CONF" ]; then
+    while IFS= read -r raw || [ -n "$raw" ]; do
+        line=$(printf '%s' "$raw" | tr -d '\r')
+        line=$(printf '%s' "$line" | sed 's/[[:space:]]*#.*$//')
+        line=$(trim "$line")
+        [ -z "$line" ] && continue
+        case "$line" in
+            *=*) ;;
+            *) log "ignoring line without '=': $line"; continue ;;
+        esac
+        key=$(trim "${line%%=*}")
+        val=$(trim "${line#*=}")
+        case "$val" in
+            \"*\") val=${val#\"}; val=${val%\"} ;;
+            \'*\') val=${val#\'}; val=${val%\'} ;;
+        esac
+        val=$(trim "$val")
+        case "$key" in
+            mode) mode=$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]') ;;
+            address) address=$val ;;
+            gateway) gateway=$val ;;
+            dns) dns=$val ;;
+            *) log "unknown key '$key'" ;;
+        esac
+    done < "$CONF"
+fi
+
+case "$gateway" in
+    -|none|NONE) gateway= ;;
+esac
+
+if [ "$mode" = static ]; then
+    [ -n "$dns" ] || dns="$DEFAULT_DNS"
+    if ! valid_address "$address"; then
+        log "invalid static address '$address'; using DHCP"
+        mode=dhcp
+    elif [ -n "$gateway" ] && ! valid_ipv4 "$gateway"; then
+        log "invalid gateway '$gateway'; using DHCP"
+        mode=dhcp
+    elif ! valid_dns "$dns"; then
+        log "invalid DNS '$dns'; using DHCP"
+        mode=dhcp
+    fi
+elif [ "$mode" != dhcp ]; then
+    log "unknown mode '$mode'; using DHCP"
+    mode=dhcp
+fi
+
+if [ "$mode" = static ]; then
+    outdir=${OUT%/*}
+    [ -n "$outdir" ] || outdir=/
+    mkdir -p "$outdir" || exit 1
+    tmp="${OUT}.$$"
+    {
+        echo "auto eth0"
+        echo "iface eth0 inet static"
+        echo "    address $address"
+        [ -n "$gateway" ] && echo "    gateway $gateway"
+        echo "    dns-nameservers $dns"
+    } > "$tmp" || { rm -f "$tmp"; exit 1; }
+    mv -f "$tmp" "$OUT" || { rm -f "$tmp"; exit 1; }
+    log "using optional static configuration: address=$address gateway=${gateway:-none} dns=$dns"
+else
+    rm -f "$OUT"
+    log "using default DHCP configuration (/etc/network/interfaces)"
+fi
+exit 0
