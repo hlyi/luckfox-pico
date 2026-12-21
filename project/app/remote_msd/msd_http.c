@@ -1,5 +1,5 @@
 /*
- * msd_http - expose media stored at an HTTP URL as a USB CD-ROM.
+ * msd_http - expose media stored at an HTTP or HTTPS URL as a USB CD-ROM.
  *
  * Flow:
  *   1. Probe the URL for its size (HTTP HEAD, or Range: bytes=0-0).
@@ -8,8 +8,8 @@
  *   3. Point the USB mass storage gadget (configfs) at /dev/nbd0 with
  *      cdrom=1 (CD-ROM) or cdrom=0 (disk), ro=1 and bind it to the UDC.
  *
- * Only plain http:// URLs are supported for now. https:// needs a TLS
- * library on the target.
+ * Both http:// and https:// URLs are supported. HTTPS verifies the server
+ * certificate and host name against the system CA bundle.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -25,6 +25,9 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -72,6 +75,16 @@ static void log_msg(const char *fmt, ...)
 	va_end(ap);
 }
 
+static char g_media_error[512];
+
+static void set_media_error(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(g_media_error, sizeof(g_media_error), fmt, ap);
+	va_end(ap);
+}
+
 /* ------------------------------------------------------------------ */
 /* URL + minimal HTTP/1.1 range client                                */
 /* ------------------------------------------------------------------ */
@@ -80,6 +93,7 @@ struct Url {
 	char scheme[8];
 	char host[256];
 	int port;
+	int https;
 	char path[1024];
 };
 
@@ -101,10 +115,13 @@ static int parse_url(const char *s, struct Url *u)
 	}
 	memcpy(u->scheme, s, n);
 	u->scheme[n] = '\0';
-	if (strcasecmp(u->scheme, "http") != 0) {
-		log_msg("only http:// URLs are supported, got %s://", u->scheme);
+	if (strcasecmp(u->scheme, "http") != 0 &&
+	    strcasecmp(u->scheme, "https") != 0) {
+		log_msg("only http:// and https:// URLs are supported, got %s://",
+			u->scheme);
 		return -1;
 	}
+	u->https = strcasecmp(u->scheme, "https") == 0;
 	p += 3;
 
 	slash = strchr(p, '/');
@@ -146,7 +163,7 @@ static int parse_url(const char *s, struct Url *u)
 		}
 		memcpy(u->host, p, n);
 		u->host[n] = '\0';
-		u->port = 80;
+		u->port = u->https ? 443 : 80;
 		if (colon && colon < slash) {
 			long v = strtol(colon + 1, NULL, 10);
 			if (v <= 0 || v > 65535) {
@@ -171,18 +188,99 @@ static int parse_url(const char *s, struct Url *u)
 
 struct Conn {
 	int fd;
+	SSL *ssl;
 	unsigned char buf[8192];
 	size_t pos, len;
 };
 
+#define TLS_CA_FILE "/etc/ssl/cert.pem"
+#define TLS_CA_FILE_ALT "/etc/ssl/certs/ca-certificates.crt"
+
+static SSL_CTX *g_ssl_ctx;
+static pthread_mutex_t g_ssl_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void tls_log_errors(const char *what, const char *host)
+{
+	unsigned long err;
+	char msg[256];
+	int logged = 0;
+
+	while ((err = ERR_get_error()) != 0) {
+		ERR_error_string_n(err, msg, sizeof(msg));
+		log_msg("%s for %s: %s", what, host, msg);
+		logged = 1;
+	}
+	if (!logged)
+		log_msg("%s for %s failed", what, host);
+}
+
+static SSL_CTX *tls_ctx_get(void)
+{
+	SSL_CTX *ctx;
+	const char *ca;
+
+	pthread_mutex_lock(&g_ssl_ctx_lock);
+	if (g_ssl_ctx) {
+		ctx = g_ssl_ctx;
+		pthread_mutex_unlock(&g_ssl_ctx_lock);
+		return ctx;
+	}
+
+	ctx = SSL_CTX_new(TLS_client_method());
+	if (!ctx) {
+		set_media_error("cannot create TLS context");
+		tls_log_errors("SSL_CTX_new", "TLS");
+		pthread_mutex_unlock(&g_ssl_ctx_lock);
+		return NULL;
+	}
+	SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
+	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+
+	ca = getenv("SSL_CERT_FILE");
+	if (!ca || !ca[0]) {
+		if (access(TLS_CA_FILE, R_OK) == 0)
+			ca = TLS_CA_FILE;
+		else
+			ca = TLS_CA_FILE_ALT;
+	}
+	ERR_clear_error();
+	if (SSL_CTX_load_verify_locations(ctx, ca, NULL) != 1) {
+		set_media_error("cannot load CA certificates from %s", ca);
+		log_msg("cannot load CA certificates from %s", ca);
+		tls_log_errors("TLS CA load", ca);
+		SSL_CTX_free(ctx);
+		pthread_mutex_unlock(&g_ssl_ctx_lock);
+		return NULL;
+	}
+
+	g_ssl_ctx = ctx;
+	pthread_mutex_unlock(&g_ssl_ctx_lock);
+	return ctx;
+}
+
+static int tls_host_is_ip(const char *host)
+{
+	struct in_addr a4;
+	struct in6_addr a6;
+
+	return inet_pton(AF_INET, host, &a4) == 1 ||
+		inet_pton(AF_INET6, host, &a6) == 1;
+}
+
 static void conn_init(struct Conn *c)
 {
 	c->fd = -1;
+	c->ssl = NULL;
 	c->pos = c->len = 0;
 }
 
 static void conn_close(struct Conn *c)
 {
+	if (c->ssl) {
+		SSL_free(c->ssl);
+		c->ssl = NULL;
+	}
 	if (c->fd >= 0)
 		close(c->fd);
 	c->fd = -1;
@@ -194,6 +292,7 @@ static int conn_open(struct Conn *c, const struct Url *u)
 	struct addrinfo hints, *res = NULL, *ai;
 	char portstr[16];
 	int rc, fd = -1;
+	SSL *ssl = NULL;
 
 	conn_close(c);
 	memset(&hints, 0, sizeof(hints));
@@ -202,6 +301,7 @@ static int conn_open(struct Conn *c, const struct Url *u)
 	snprintf(portstr, sizeof(portstr), "%d", u->port);
 	rc = getaddrinfo(u->host, portstr, &hints, &res);
 	if (rc != 0) {
+		set_media_error("cannot resolve %s: %s", u->host, gai_strerror(rc));
 		log_msg("resolve %s: %s", u->host, gai_strerror(rc));
 		return -1;
 	}
@@ -216,6 +316,8 @@ static int conn_open(struct Conn *c, const struct Url *u)
 	}
 	freeaddrinfo(res);
 	if (fd < 0) {
+		set_media_error("cannot connect to %s:%d: %s", u->host, u->port,
+				strerror(errno));
 		log_msg("connect %s:%d: %s", u->host, u->port, strerror(errno));
 		return -1;
 	}
@@ -226,25 +328,148 @@ static int conn_open(struct Conn *c, const struct Url *u)
 		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 	}
+
+	if (u->https) {
+		SSL_CTX *ctx = tls_ctx_get();
+		X509_VERIFY_PARAM *param;
+		int is_ip = tls_host_is_ip(u->host);
+
+		if (!ctx) {
+			close(fd);
+			return -1;
+		}
+		ssl = SSL_new(ctx);
+		if (!ssl) {
+			set_media_error("TLS setup failed for %s", u->host);
+			tls_log_errors("SSL_new", u->host);
+			close(fd);
+			return -1;
+		}
+		if (!is_ip && SSL_set_tlsext_host_name(ssl, u->host) != 1) {
+			set_media_error("TLS SNI setup failed for %s", u->host);
+			tls_log_errors("TLS SNI", u->host);
+			SSL_free(ssl);
+			close(fd);
+			return -1;
+		}
+		param = SSL_get0_param(ssl);
+		X509_VERIFY_PARAM_set_hostflags(param,
+					       X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+		if ((is_ip && X509_VERIFY_PARAM_set1_ip_asc(param, u->host) != 1) ||
+		    (!is_ip && X509_VERIFY_PARAM_set1_host(param, u->host, 0) != 1)) {
+			set_media_error("TLS host check setup failed for %s", u->host);
+			tls_log_errors("TLS host check", u->host);
+			SSL_free(ssl);
+			close(fd);
+			return -1;
+		}
+		if (SSL_set_fd(ssl, fd) != 1) {
+			set_media_error("TLS socket setup failed for %s", u->host);
+			tls_log_errors("SSL_set_fd", u->host);
+			SSL_free(ssl);
+			close(fd);
+			return -1;
+		}
+		ERR_clear_error();
+		rc = SSL_connect(ssl);
+		if (rc != 1) {
+			long vr = SSL_get_verify_result(ssl);
+			if (vr != X509_V_OK) {
+				const char *reason = X509_verify_cert_error_string(vr);
+				if (vr == X509_V_ERR_CERT_NOT_YET_VALID ||
+				    vr == X509_V_ERR_CERT_HAS_EXPIRED) {
+					set_media_error("TLS certificate check failed for %s: %s (check system time)",
+							u->host, reason);
+				} else {
+					set_media_error("TLS certificate check failed for %s: %s",
+							u->host, reason);
+				}
+				log_msg("TLS certificate check failed for %s: %s",
+					u->host, reason);
+			} else {
+				unsigned long e = ERR_peek_last_error();
+				char emsg[256];
+				if (e) {
+					ERR_error_string_n(e, emsg, sizeof(emsg));
+					set_media_error("TLS handshake failed for %s: %s",
+							u->host, emsg);
+				} else {
+					set_media_error("TLS handshake failed for %s", u->host);
+				}
+			}
+			tls_log_errors("TLS handshake", u->host);
+			SSL_free(ssl);
+			close(fd);
+			ERR_clear_error();
+			return -1;
+		}
+	}
 	c->fd = fd;
+	c->ssl = ssl;
 	c->pos = c->len = 0;
 	return 0;
 }
 
-static int send_all(int fd, const void *buf, size_t len)
+static int conn_send_all(struct Conn *c, const void *buf, size_t len)
 {
 	const unsigned char *p = buf;
+
 	while (len > 0) {
-		ssize_t n = send(fd, p, len, 0);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
+		size_t chunk = len > (size_t)INT_MAX ? (size_t)INT_MAX : len;
+		if (c->ssl) {
+			int n;
+			ERR_clear_error();
+			n = SSL_write(c->ssl, p, (int)chunk);
+			if (n <= 0) {
+				int e = SSL_get_error(c->ssl, n);
+				if (e == SSL_ERROR_SYSCALL && errno == EINTR)
+					continue;
+				return -1;
+			}
+			p += n;
+			len -= (size_t)n;
+		} else {
+			ssize_t n = send(c->fd, p, chunk, 0);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				return -1;
+			}
+			p += n;
+			len -= (size_t)n;
 		}
-		p += n;
-		len -= (size_t)n;
 	}
 	return 0;
+}
+
+static ssize_t conn_read_some(struct Conn *c, void *buf, size_t len)
+{
+	if (c->ssl) {
+		for (;;) {
+			int n;
+			if (len > (size_t)INT_MAX)
+				len = (size_t)INT_MAX;
+			ERR_clear_error();
+			n = SSL_read(c->ssl, buf, (int)len);
+			if (n > 0)
+				return n;
+			{
+				int e = SSL_get_error(c->ssl, n);
+				if (e == SSL_ERROR_ZERO_RETURN)
+					return 0;
+				if (e == SSL_ERROR_SYSCALL && errno == EINTR)
+					continue;
+				return -1;
+			}
+		}
+	}
+	{
+		ssize_t n;
+		do {
+			n = recv(c->fd, buf, len, 0);
+		} while (n < 0 && errno == EINTR);
+		return n;
+	}
 }
 
 static int conn_fill(struct Conn *c)
@@ -252,9 +477,7 @@ static int conn_fill(struct Conn *c)
 	ssize_t n;
 	if (c->pos < c->len)
 		return 0;
-	do {
-		n = recv(c->fd, c->buf, sizeof(c->buf), 0);
-	} while (n < 0 && errno == EINTR);
+	n = conn_read_some(c, c->buf, sizeof(c->buf));
 	if (n <= 0)
 		return -1;
 	c->pos = 0;
@@ -297,10 +520,7 @@ static int conn_readdata(struct Conn *c, void *dst, size_t len)
 			continue;
 		}
 		{
-			ssize_t n;
-			do {
-				n = recv(c->fd, out, len, 0);
-			} while (n < 0 && errno == EINTR);
+			ssize_t n = conn_read_some(c, out, len);
 			if (n <= 0)
 				return -1;
 			out += n;
@@ -359,30 +579,43 @@ static void parse_content_range(const char *v, struct HttpResponse *r)
 static int http_send_request(struct Conn *c, const struct Url *u, int head,
 			     long long off, long long end)
 {
+	char hosthdr[300];
 	char req[2048];
-	int n;
+	int n, is_v6 = strchr(u->host, ':') != NULL;
+	int default_port = u->https ? 443 : 80;
 
+	if (u->port == default_port) {
+		if (is_v6)
+			snprintf(hosthdr, sizeof(hosthdr), "[%s]", u->host);
+		else
+			snprintf(hosthdr, sizeof(hosthdr), "%s", u->host);
+	} else {
+		if (is_v6)
+			snprintf(hosthdr, sizeof(hosthdr), "[%s]:%d", u->host, u->port);
+		else
+			snprintf(hosthdr, sizeof(hosthdr), "%s:%d", u->host, u->port);
+	}
 	if (head) {
 		n = snprintf(req, sizeof(req),
 			     "HEAD %s HTTP/1.1\r\n"
-			     "Host: %s:%d\r\n"
+			     "Host: %s\r\n"
 			     "User-Agent: msd_http/1.0\r\n"
 			     "Accept-Encoding: identity\r\n"
 			     "Connection: keep-alive\r\n\r\n",
-			     u->path, u->host, u->port);
+			     u->path, hosthdr);
 	} else {
 		n = snprintf(req, sizeof(req),
 			     "GET %s HTTP/1.1\r\n"
-			     "Host: %s:%d\r\n"
+			     "Host: %s\r\n"
 			     "User-Agent: msd_http/1.0\r\n"
 			     "Accept-Encoding: identity\r\n"
 			     "Range: bytes=%lld-%lld\r\n"
 			     "Connection: keep-alive\r\n\r\n",
-			     u->path, u->host, u->port, off, end);
+			     u->path, hosthdr, off, end);
 	}
 	if (n <= 0 || (size_t)n >= sizeof(req))
 		return -1;
-	return send_all(c->fd, req, (size_t)n);
+	return conn_send_all(c, req, (size_t)n);
 }
 
 static int http_read_response(struct Conn *c, struct HttpResponse *r)
@@ -439,8 +672,17 @@ static int http_read_response(struct Conn *c, struct HttpResponse *r)
 /* Handle a Location header: absolute, root-relative or path-relative. */
 static int url_apply_redirect(struct Url *u, const char *loc)
 {
-	if (strncasecmp(loc, "http://", 7) == 0)
+	if (strncasecmp(loc, "http://", 7) == 0 ||
+	    strncasecmp(loc, "https://", 8) == 0)
 		return parse_url(loc, u);
+	if (loc[0] == '/' && loc[1] == '/') {
+		char abs[2048];
+		int n = snprintf(abs, sizeof(abs), "%s:%s",
+				 u->https ? "https" : "http", loc);
+		if (n <= 0 || (size_t)n >= sizeof(abs))
+			return -1;
+		return parse_url(abs, u);
+	}
 	if (loc[0] == '/') {
 		if (strlen(loc) >= sizeof(u->path))
 			return -1;
@@ -586,6 +828,7 @@ static int http_probe_size(struct Url *u, struct Conn *c, long long *size)
 {
 	struct HttpResponse r;
 
+	g_media_error[0] = '\0';
 	conn_close(c);
 	if (conn_open(c, u) == 0 && http_send_request(c, u, 1, 0, 0) == 0 &&
 	    http_read_response(c, &r) == 0) {
@@ -600,15 +843,21 @@ static int http_probe_size(struct Url *u, struct Conn *c, long long *size)
 			return 0;
 		}
 	}
+	if (!g_media_error[0] && c->fd >= 0)
+		set_media_error("HTTP HEAD request failed for %s", u->host);
 	/* HEAD not usable: try a 1-byte range GET. */
 	conn_close(c);
 	if (conn_open(c, u) < 0)
 		return -1;
 	if (http_send_request(c, u, 0, 0, 0) < 0) {
+		if (!g_media_error[0])
+			set_media_error("HTTP GET request failed for %s", u->host);
 		conn_close(c);
 		return -1;
 	}
 	if (http_read_response(c, &r) < 0) {
+		if (!g_media_error[0])
+			set_media_error("HTTP response failed for %s", u->host);
 		conn_close(c);
 		return -1;
 	}
@@ -622,6 +871,7 @@ static int http_probe_size(struct Url *u, struct Conn *c, long long *size)
 		conn_close(c);
 		return 0;
 	}
+	set_media_error("media server returned HTTP %d", r.status);
 	log_msg("cannot determine media size (HTTP %d)", r.status);
 	conn_close(c);
 	return -1;
@@ -666,8 +916,11 @@ static int media_init(struct Media *m, const char *url, size_t chunk_kb,
 
 	memset(m, 0, sizeof(*m));
 	conn_init(&m->conn);
-	if (parse_url(url, &m->url) < 0)
+	if (parse_url(url, &m->url) < 0) {
+		if (!g_media_error[0])
+			set_media_error("invalid URL (see log)");
 		return -1;
+	}
 	if (chunk_kb == 0)
 		chunk_kb = 64;
 	m->chunk = chunk_kb * 1024;
@@ -1323,12 +1576,12 @@ static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage:\n"
-		"  %s serve <http-url> [options]   serve one URL (no web server)\n"
+		"  %s serve <url> [options]        serve one http:// or https:// URL (no web server)\n"
 		"  %s web [options]                run the control web server\n"
 		"Options:\n"
 		"  --dev <path>          NBD device to use (default /dev/nbd0)\n"
 		"  --name <name>         USB gadget configfs name (default msd)\n"
-		"  --chunk-kb <n>        HTTP range fetch / cache block size (default 64)\n"
+		"  --chunk-kb <n>        HTTP(S) range fetch / cache block size (default 64)\n"
 		"  --cache-kb <n>        Total cache size in KB (default 4096)\n"
 		"  --port <n>            Control web server port (default 8080, web mode)\n"
 		"  --pidfile <path>      Write daemon PID here (default /var/run/msd_http.pid)\n"
@@ -1603,14 +1856,23 @@ static int session_start(struct Session *s, const char *url,
 		return -1;
 	}
 
+	g_media_error[0] = '\0';
 	if (retry_timeout > 0) {
 		if (probe_with_retry(&s->media, url, o->chunk_kb, o->cache_kb,
 				     retry_timeout) < 0) {
-			set_error("cannot open media URL: %s", url);
+			if (g_media_error[0])
+				set_error("cannot open media URL: %s: %s", url,
+					  g_media_error);
+			else
+				set_error("cannot open media URL: %s", url);
 			goto fail;
 		}
 	} else if (media_init(&s->media, url, o->chunk_kb, o->cache_kb) < 0) {
-		set_error("cannot open media URL: %s", url);
+		if (g_media_error[0])
+			set_error("cannot open media URL: %s: %s", url,
+				  g_media_error);
+		else
+			set_error("cannot open media URL: %s", url);
 		goto fail;
 	}
 	log_msg("media %s size %lld bytes", url, s->media.size);
@@ -1894,7 +2156,7 @@ static const char g_page_html[] =
 "<div id=\"edit-box\" style=\"display:none\">"
 "<h3>Edit URL</h3>"
 "<p><input id=\"edit-name\" type=\"text\" placeholder=\"Name\"></p>"
-"<p><input id=\"edit-url\" type=\"text\" placeholder=\"http://192.168.1.10/image.iso\"></p>"
+"<p><input id=\"edit-url\" type=\"text\" placeholder=\"https://192.168.1.10/image.iso\"></p>"
 "<p><label>Mode <select id=\"edit-mode\">"
 "<option value=\"cdrom\">CD-ROM</option>"
 "<option value=\"disk\">USB disk</option>"
@@ -1904,7 +2166,7 @@ static const char g_page_html[] =
 "</div>"
 "<h3>Add URL</h3>"
 "<p><input id=\"new-name\" type=\"text\" placeholder=\"Name, for example Ubuntu ISO\"></p>"
-"<p><input id=\"new-url\" type=\"text\" placeholder=\"http://192.168.1.10/image.iso\"></p>"
+"<p><input id=\"new-url\" type=\"text\" placeholder=\"https://192.168.1.10/image.iso\"></p>"
 "<p><label>Mode <select id=\"new-mode\">"
 "<option value=\"\">Auto (from file type)</option>"
 "<option value=\"cdrom\">CD-ROM</option>"
@@ -2058,7 +2320,7 @@ static const char g_app_js[] =
 "  var name = nameInput.value.trim();\n"
 "  var url = urlInput.value.trim();\n"
 "  if (!name) { setMessage('Enter a name for the URL.', true); return; }\n"
-"  if (!/^http:\\/\\//i.test(url)) { setMessage('URL must start with http://', true); return; }\n"
+"  if (!/^https?:\\/\\//i.test(url)) { setMessage('URL must start with http:// or https://', true); return; }\n"
 "  if (/\\s/.test(url)) { setMessage('URL must not contain spaces.', true); return; }\n"
 "  if (findEntry(url)) { setMessage('This URL is already in the list.', true); return; }\n"
 "  var mode = newMode.value || guessMode(url);\n"
@@ -2088,7 +2350,7 @@ static const char g_app_js[] =
 "  var url = editUrl.value.trim();\n"
 "  var mode = editMode.value === 'disk' ? 'disk' : 'cdrom';\n"
 "  if (!name) { setMessage('Enter a name for the URL.', true); return; }\n"
-"  if (!/^http:\\/\\//i.test(url)) { setMessage('URL must start with http://', true); return; }\n"
+"  if (!/^https?:\\/\\//i.test(url)) { setMessage('URL must start with http:// or https://', true); return; }\n"
 "  if (/\\s/.test(url)) { setMessage('URL must not contain spaces.', true); return; }\n"
 "  if (url !== editingUrl && findEntry(url)) { setMessage('This URL is already in the list.', true); return; }\n"
 "  var oldUrl = entry.url;\n"
