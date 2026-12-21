@@ -1062,6 +1062,16 @@ static void gadget_cleanup(struct Gadget *g)
 {
 	char p[PATH_MAX];
 
+	/* Eject the LUN before unbinding the UDC.  Otherwise the
+	 * file-storage thread can still be doing I/O on /dev/nbd0 and
+	 * race the DWC3 endpoint teardown, which crashes the RV1106
+	 * kernel in __dwc3_gadget_ep_set_halt. */
+	gadget_path(g, p, sizeof(p), "functions/mass_storage.0/lun.0/file");
+	if (access(p, F_OK) == 0) {
+		if (write_file_str(p, "\n") < 0)
+			log_msg("failed to eject LUN before unbind");
+	}
+
 	gadget_path(g, p, sizeof(p), "UDC");
 	if (access(p, F_OK) == 0)
 		gadget_unbind_path(p);
@@ -1186,6 +1196,12 @@ static int gadget_setup(struct Gadget *g, const char *name,
 
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0");
 	if (make_dir(p) < 0)
+		goto fail;
+	/* Do not halt the bulk endpoints.  On the RV1106 DWC3 a halt
+	 * racing disconnect can dereference a NULL dwc3 pointer.  The
+	 * function reports errors with a zero-length packet instead. */
+	gadget_path(g, p, sizeof(p), "functions/mass_storage.0/stall");
+	if (write_file_str(p, "0") < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0/lun.0/cdrom");
 	if (write_file_str(p, disk ? "0" : "1") < 0)
@@ -1553,6 +1569,8 @@ static void session_stop(struct Session *s)
 		pthread_join(s->th_do_it, NULL);
 		s->do_it_started = 0;
 	}
+	if (s->nbd_fd >= 0)
+		ioctl(s->nbd_fd, NBD_CLEAR_SOCK);
 	if (s->sp[0] >= 0)
 		close(s->sp[0]);
 	if (s->sp[1] >= 0)
@@ -1872,6 +1890,7 @@ static const char g_page_html[] =
 "<tbody id=\"url-list\"></tbody></table>"
 "<p><button id=\"mount-selected\" type=\"button\">Mount selected URL</button> "
 "<button id=\"save-config\" type=\"button\">Save configuration</button></p>"
+"<div id=\"message\"></div>"
 "<div id=\"edit-box\" style=\"display:none\">"
 "<h3>Edit URL</h3>"
 "<p><input id=\"edit-name\" type=\"text\" placeholder=\"Name\"></p>"
@@ -1892,7 +1911,6 @@ static const char g_page_html[] =
 "<option value=\"disk\">USB disk</option>"
 "</select></label></p>"
 "<button id=\"add-url\" type=\"button\">Add URL</button>"
-"<div id=\"message\"></div>"
 "<script src=\"/app.js\"></script>"
 "</body></html>";
 
