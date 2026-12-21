@@ -3,7 +3,7 @@
  *
  * Payload format:
  *   {"urls":[{"name":"...","url":"http://...","mode":"cdrom"}],
- *    "last_used":"http://..."}
+ *    "last_used":"http://..."}  (http:// or https:// URLs)
  *
  * The payload is stored by config_store in msd_http_cfg.a / msd_http_cfg.b.
  */
@@ -206,11 +206,18 @@ const char *msd_config_guess_mode(const char *url)
 static int valid_url(const char *s)
 {
 	const unsigned char *p;
+	const char *auth;
 	size_t len;
 
-	if (!s || !s[0] || strncasecmp(s, "http://", 7) != 0)
+	if (!s || !s[0])
 		return 0;
-	if (s[7] == '\0' || s[7] == '/' || s[7] == '?' || s[7] == '#')
+	if (strncasecmp(s, "https://", 8) == 0)
+		auth = s + 8;
+	else if (strncasecmp(s, "http://", 7) == 0)
+		auth = s + 7;
+	else
+		return 0;
+	if (*auth == '\0' || *auth == '/' || *auth == '?' || *auth == '#')
 		return 0;
 	len = strlen(s);
 	if (len >= MSD_CONFIG_MAX_URL)

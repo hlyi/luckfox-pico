@@ -1,7 +1,7 @@
 # msd_http - remote media as USB CD-ROM or disk
 
-`msd_http` makes an image served over HTTP appear on the PC as a read-only
-USB CD-ROM or USB disk.
+`msd_http` makes an image served over HTTP or HTTPS appear on the PC as a
+read-only USB CD-ROM or USB disk.
 It is built for Luckfox Pico Pro Max (RV1106, Alpine Linux).
 
 The firmware rootfs is read-only. `msd_http` runs a tiny web control server
@@ -14,19 +14,23 @@ configuration. Runtime files go to tmpfs.
 
 ```
 browser --> control web server (port 8080) --> msd_http session
-HTTP server  <-- Range GETs --  msd_http  <-- /dev/nbd0 --  usb gadget  --USB-->  PC
+HTTP(S) server <-- Range GETs -- msd_http <-- /dev/nbd0 -- usb gadget --USB--> PC
 ```
 
 1. The control server accepts a URL from the web page (`POST /mount`).
 2. `msd_http` asks the URL for the media size (`HEAD`, or `Range: bytes=0-0`).
+   For `https://` URLs, it checks the server certificate and host name with
+   the CA bundle at `/etc/ssl/cert.pem`. Set `SSL_CERT_FILE` to use another
+   CA file.
 3. It serves the URL as a read-only NBD device (`/dev/nbd0`). NBD reads are
    turned into HTTP Range requests. A small block cache (default 64 KB blocks,
    4 MB total) hides HTTP latency from the USB host.
 4. It configures the USB mass storage gadget in configfs with
    `lun.0/file=/dev/nbd0`, `ro=1`, and `cdrom=1` (CD-ROM) or `cdrom=0`
    (disk). Then it binds the gadget to the UDC.
-5. The RJ45 port is brought up on `eth0` with DHCP by Alpine networking
-   (`/etc/network/interfaces`).
+5. The RJ45 port is brought up on `eth0` by Alpine networking. DHCP is the
+   default. A static IPv4 address can be saved in `/userdata/network.conf`
+   with `netconfig` (see "Network configuration and time sync").
 
 Kernel options used in `luckfox_rv1106_linux_defconfig`:
 `CONFIG_BLK_DEV_NBD=y`, `CONFIG_USB_CONFIGFS=y`,
@@ -101,7 +105,11 @@ On the board:
 /etc/init.d/msdhttp status
 ```
 
-Logs go to `/run/msd_http.log`.
+Logs go to `/run/msd_http.log`. If opening a media URL fails, the web
+error and the log show the cause. For HTTPS, `certificate is not yet
+valid` or `certificate has expired` means the board clock is wrong. Check
+`date`, sync with `ntpd -q`, then try again. `cannot load CA certificates`
+means `/etc/ssl/cert.pem` is missing or unreadable.
 
 ### One-shot mode (no web server)
 
@@ -142,7 +150,7 @@ The slot payload is JSON:
 ```
 
 `urls` is the list of selectable images. Each entry has a user-specified
-`name`, an `http://` URL, and a `mode` (`cdrom` or `disk`). The page writes
+`name`, an `http://` or `https://` URL, and a `mode` (`cdrom` or `disk`). The page writes
 the mode you choose when you add or edit an entry. URL entries must be
 unique. A configuration holds up to 128 entries. If `mode` is absent in a
 stored config, the server sets it from the URL extension. `last_used` is
@@ -168,9 +176,11 @@ Runtime files use tmpfs:
 
 | Path | Use |
 |------|-----|
-| `/run` | tmpfs. Holds `msd_http.pid`, `msd_http.log`, and `resolv.conf`. `/var/run` links to `/run`. |
+| `/run` | tmpfs. Holds `msd_http.pid`, `msd_http.log`, `resolv.conf`, `network.interfaces`, `network-config.log`, and `time-sync.log`. `/var/run` links to `/run`. |
 | `/tmp` | tmpfs, mode `1777`. |
-| `/etc/resolv.conf` | Symlink to `../run/resolv.conf`. `udhcpc` writes DNS to `/run/resolv.conf` (`RESOLV_CONF` in `/etc/udhcpc/udhcpc.conf`). |
+| `/etc/resolv.conf` | Symlink to `../run/resolv.conf`. `udhcpc` and static `ifup` hooks write DNS to `/run/resolv.conf`. |
+| `/etc/network/interfaces` | Default DHCP configuration. It is not changed by the static IP option. |
+| `/run/network.interfaces` | Optional static configuration, generated from `/userdata/network.conf` only when static mode is valid. |
 
 `luckfox-alpine-post.sh` prepares the rootfs for read-only use:
 
@@ -187,6 +197,83 @@ same SSH host keys. To make new keys, remove
 `output/out/rootfs_uclibc_rv1106/etc/ssh/ssh_host_*` and run
 `./build.sh firmware`.
 
+## Network configuration and time sync
+
+### Boot order and userdata
+
+`ubiattach` is in the boot runlevel and attaches the userdata MTD partition
+before `localmount`. The `localmount` service mounts `/userdata` from
+`/etc/fstab`. Services that need userdata declare `need localmount`:
+`networking`, `msdhttp`, `sshd`, and `time-sync`. `/etc/conf.d/sshd` sets
+`rc_need="localmount"`, so SSH starts after `/userdata` is mounted. The
+`networking` service runs `/usr/libexec/network-config` after `/userdata` is
+mounted. `local` (`/etc/local.d/crond.start`) runs after the default
+services. So `/userdata` is mounted before network configuration, msd_http,
+SSH, time sync, and cron.
+
+### DHCP and optional static IP
+
+No static address is configured in the image. By default `eth0` uses DHCP
+from `/etc/network/interfaces`. That file stays unchanged.
+
+To optionally use a static IPv4 address, use `netconfig` on the board:
+
+```sh
+netconfig show
+netconfig static <address/cidr> <gateway|-> [dns ...]
+rc-service networking restart    # or reboot; SSH may disconnect
+netconfig dhcp                    # return to DHCP
+```
+
+For example only:
+
+```sh
+netconfig static 192.168.1.50/24 192.168.1.1 192.168.1.1 1.1.1.1
+```
+
+If DNS is omitted, `8.8.8.8 8.8.4.4` is used. Use `-` or `none` for no
+gateway. `netconfig` writes `/userdata/network.conf` and runs
+`/usr/libexec/network-config`.
+
+On each `networking` start, `/usr/libexec/network-config` reads
+`/userdata/network.conf`. If it has valid `mode=static`, the script writes
+`/run/network.interfaces` and `networking` uses it. If the file is absent,
+has `mode=dhcp`, or has invalid static settings, the script removes
+`/run/network.interfaces` and `networking` uses the default DHCP file
+`/etc/network/interfaces`. Status messages go to
+`/run/network-config.log`.
+
+You can also edit `/userdata/network.conf` directly:
+
+```sh
+mode=static
+address=192.168.1.50/24
+gateway=192.168.1.1
+dns="192.168.1.1 1.1.1.1"
+```
+
+After a manual edit, run `/usr/libexec/network-config` before
+`rc-service networking restart`, or reboot. Static DNS is written to
+`/run/resolv.conf` by `/etc/network/if-up.d/resolv-conf`. DHCP DNS is
+written by `udhcpc`.
+
+### Automatic NTP time sync
+
+`/etc/init.d/time-sync` starts after networking. It waits for an IPv4
+address on `eth0` and a nameserver in `/run/resolv.conf`, then runs
+`timeout 15 ntpd -q -n`. The `-n` option is required: without it, BusyBox
+`ntpd` forks into the background and the parent returns at once, before the
+clock is set.
+
+- If the clock is not yet set, it retries every 5 seconds.
+- After a successful sync, it saves the time to the RTC with `hwclock -w`
+  and waits 6 hours (21600 seconds).
+- If a later sync fails, it returns to 5 second retries until it succeeds.
+
+Logs go to `/run/time-sync.log` (`rc-service time-sync status`).
+`/etc/local.d/crond.start` only starts `crond`; the old NTP block and the
+6-hour cron entry were removed so there is only one time sync process.
+
 ## Build
 
 ```sh
@@ -197,13 +284,20 @@ same SSH host keys. To make new keys, remove
 
 The overlay `overlay-luckfox-remote-msd` is added to `RK_POST_OVERLAY` in the
 Alpine Pro Max board config. `overlay-luckfox-alpine-spi_nand` holds the
-`fstab`, `inittab`, `ubiattach` service, and `udhcpc.conf`. `luckfox-alpine-post.sh`
-copies the binary from `output/out/app_out/bin/msd_http` into the rootfs
-`/usr/bin/msd_http` and prepares the runtime files.
+`fstab`, `inittab`, `ubiattach` service, `udhcpc.conf`, `sshd` dependency
+config, optional network configuration scripts, and the `time-sync` service. `luckfox-alpine-post.sh` copies the
+binary from `output/out/app_out/bin/msd_http` into the rootfs
+`/usr/bin/msd_http`, sets script modes, and prepares the runtime files. The
+app build also builds the static OpenSSL library in
+`sysdrv/tools/board/toolkits/openssl` when it is not present.
 
 ## Limits
 
-- Only `http://` URLs are supported; `https://` needs a TLS library.
+- `http://` and `https://` URLs are supported. HTTPS checks the server
+  certificate and host name against the system CA bundle. It uses OpenSSL
+  1.1.1 from the SDK, built statically into `msd_http`. Redirects between
+  HTTP and HTTPS are followed. The control web server on port 8080 is still
+  plain HTTP.
 - The control server has no login/password. Use it on a trusted LAN only.
 - The HTTP server must support `Range` requests for efficient streaming. A
   server that ignores `Range` still works, but each read downloads from the
