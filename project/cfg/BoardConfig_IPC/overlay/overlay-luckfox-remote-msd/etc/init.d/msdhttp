@@ -30,6 +30,10 @@ is_running() {
 cleanup_gadget() {
 	G=/sys/kernel/config/usb_gadget/$GADGET_NAME
 	[ -d "$G" ] || return 0
+	# Clear the LUN backing file before unbinding, so the file-storage
+	# thread cannot race the DWC3 endpoint teardown.
+	[ -w "$G/functions/mass_storage.0/lun.0/file" ] && \
+		echo > "$G/functions/mass_storage.0/lun.0/file" 2>/dev/null
 	echo none > "$G/UDC" 2>/dev/null
 	rm -f "$G/configs/c.1/mass_storage.0" 2>/dev/null
 	rmdir "$G/configs/c.1/strings/0x409" 2>/dev/null

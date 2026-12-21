@@ -1,3 +1,6 @@
+# -b: background if no lease. ifupdown-ng already passes -b.
+# -T 1 -t 1: make the first attempt end quickly so boot does not wait for link.
+# -A 1: retry quickly in the background after link-up.
 auto eth0
 iface eth0 inet dhcp
-    udhcpc_opts -A 2 -t 2
+    udhcpc_opts -b -T 1 -t 1 -A 1

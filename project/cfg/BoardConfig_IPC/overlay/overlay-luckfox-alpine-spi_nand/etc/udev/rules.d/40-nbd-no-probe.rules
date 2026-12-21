@@ -1,0 +1,4 @@
+# The NBD device is an internal USB gadget backing store.  Do not run blkid
+# or create persistent-storage links for it, because those probes can race
+# with NBD teardown and cause I/O errors after NBD_DISCONNECT.
+SUBSYSTEM=="block", KERNEL=="nbd*", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"
