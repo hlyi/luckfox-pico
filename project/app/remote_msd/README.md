@@ -1,7 +1,7 @@
 # msd_http - remote media as USB CD-ROM or disk
 
-`msd_http` makes an image served over HTTP or HTTPS appear on the PC as a
-read-only USB CD-ROM or USB disk.
+`msd_http` makes an image served over HTTP/HTTPS or stored as a local file
+appear on the PC as a read-only USB CD-ROM or USB disk.
 It is built for Luckfox Pico Pro Max (RV1106, Alpine Linux).
 
 The firmware rootfs is read-only. `msd_http` runs a tiny web control server
@@ -21,10 +21,12 @@ HTTP(S) server <-- Range GETs -- msd_http <-- /dev/nbd0 -- usb gadget --USB--> P
 2. `msd_http` asks the URL for the media size (`HEAD`, or `Range: bytes=0-0`).
    For `https://` URLs, it checks the server certificate and host name with
    the CA bundle at `/etc/ssl/cert.pem`. Set `SSL_CERT_FILE` to use another
-   CA file.
+   CA file. For `file://` URLs, it opens the local file and reads its size
+   with `stat`.
 3. It serves the URL as a read-only NBD device (`/dev/nbd0`). NBD reads are
    turned into HTTP Range requests. A small block cache (default 64 KB blocks,
-   4 MB total) hides HTTP latency from the USB host.
+   4 MB total) hides HTTP latency from the USB host. `file://` reads use
+   `pread()` on the board and do not use the network or cache.
 4. It configures the USB mass storage gadget in configfs with
    `lun.0/file=/dev/nbd0`, `ro=1`, and `cdrom=1` (CD-ROM) or `cdrom=0`
    (disk). Then it binds the gadget to the UDC.
@@ -52,6 +54,10 @@ Open `http://<device-ip>:8080/` in a browser:
   options are **Auto (from file type)**, **CD-ROM**, and **USB disk**. Auto
   uses the URL file extension: `.iso` and `.udf` use **CD-ROM**; all other
   files use **USB disk**. The selected mode is stored in the configuration.
+- URLs can use `http://`, `https://`, or `file://`. A `file://` URL points to
+  a file on the board, for example `file:///mnt/sdcard/image.iso` (the SD card
+  auto-mount) or `file:///userdata/image.iso`. It is not a file on the PC
+  browser.
 - Press **Edit** on a row to change the name, mode, or URL of that entry.
   Press **Apply edit** to update the page list, then **Save configuration**
   to write it to `/userdata`.
@@ -90,6 +96,8 @@ curl -X POST --data-urlencode "url=http://192.168.1.10/images/ubuntu.iso" \
 curl -X POST -d "mode=disk" \
      --data-urlencode "url=http://192.168.1.10/images/disk.img" \
      http://192.168.0.10:8080/mount
+curl -X POST --data-urlencode "url=file:///mnt/sdcard/image.iso" \
+     http://192.168.0.10:8080/mount
 curl -X POST http://192.168.0.10:8080/stop
 curl http://192.168.0.10:8080/api/config
 curl -X POST -H "Content-Type: application/json" \
@@ -115,6 +123,7 @@ means `/etc/ssl/cert.pem` is missing or unreadable.
 
 ```sh
 /usr/bin/msd_http serve http://192.168.1.10/images/ubuntu.iso
+/usr/bin/msd_http serve file:///mnt/sdcard/ubuntu.iso
     [--dev /dev/nbd0] [--name msd] [--chunk-kb 64] [--cache-kb 4096]
     [--pidfile /var/run/msd_http.pid] [--logfile /run/msd_http.log]
     [--connect-timeout 30] [--disk] [-d]
@@ -150,7 +159,7 @@ The slot payload is JSON:
 ```
 
 `urls` is the list of selectable images. Each entry has a user-specified
-`name`, an `http://` or `https://` URL, and a `mode` (`cdrom` or `disk`). The page writes
+`name`, an `http://`, `https://`, or `file://` URL, and a `mode` (`cdrom` or `disk`). The page writes
 the mode you choose when you add or edit an entry. URL entries must be
 unique. A configuration holds up to 128 entries. If `mode` is absent in a
 stored config, the server sets it from the URL extension. `last_used` is
@@ -176,7 +185,7 @@ Runtime files use tmpfs:
 
 | Path | Use |
 |------|-----|
-| `/run` | tmpfs. Holds `msd_http.pid`, `msd_http.log`, `resolv.conf`, `network.interfaces`, `network-config.log`, and `time-sync.log`. `/var/run` links to `/run`. |
+| `/run` | tmpfs. Holds `msd_http.pid`, `msd_http.log`, `resolv.conf`, `network.interfaces`, `network-config.log`, `time-sync.log`, `sd-automount.log`, and `sdcard-mount.dev`. `/var/run` links to `/run`. |
 | `/tmp` | tmpfs, mode `1777`. |
 | `/etc/resolv.conf` | Symlink to `../run/resolv.conf`. `udhcpc` and static `ifup` hooks write DNS to `/run/resolv.conf`. |
 | `/etc/network/interfaces` | Default DHCP configuration. It is not changed by the static IP option. |
@@ -190,7 +199,26 @@ Runtime files use tmpfs:
 - Generates SSH host keys in `/etc/ssh/ssh_host_*` if they are missing.
 - Clears `/etc/modules`, because the drivers are built in.
 - Installs `/usr/bin/msd_http`.
-- Creates `/userdata` as the mount point.
+- Creates `/userdata` and `/mnt/sdcard` as mount points.
+
+### SD card auto-mount
+
+The Pro Max device tree keeps SDMMC in removable mode, so the card detect
+pin reports card insertion and removal. `udev` and `udev-trigger` start in
+the boot runlevel after `/proc`, `/sys`, and `/dev` are mounted.
+`/etc/udev/rules.d/61-sd-cards-auto-mount-ro.rules` calls
+`/usr/libexec/sd-automount` for `mmcblk*` devices whose card type is `SD`.
+
+- On insertion, the first filesystem found (FAT32/vfat, exFAT, or ext2/3/4)
+  is mounted read-only at `/mnt/sdcard`.
+- A card inserted before boot is mounted during udev coldplug. A card
+  inserted after boot is detected by the card detect interrupt.
+- On removal, the card is lazily unmounted and the next insertion mounts
+  again.
+- Mount messages go to `/run/sd-automount.log`.
+
+`/etc/fstab` also has `/dev/mmcblk1p1 /mnt/sdcard auto noauto,ro 0 0` for
+manual mounts. The SDMMC host is `mmc1`, so the card is `/dev/mmcblk1`.
 
 The log is lost on reboot. All devices built from the same rootfs share the
 same SSH host keys. To make new keys, remove
@@ -201,8 +229,9 @@ same SSH host keys. To make new keys, remove
 
 ### Boot order and userdata
 
-`ubiattach` is in the boot runlevel and attaches the userdata MTD partition
-before `localmount`. The `localmount` service mounts `/userdata` from
+`udev` and `udev-trigger` are in the boot runlevel. `ubiattach` is also in
+the boot runlevel and attaches the userdata MTD partition before
+`localmount`. The `localmount` service mounts `/userdata` from
 `/etc/fstab`. Services that need userdata declare `need localmount`:
 `networking`, `msdhttp`, `sshd`, and `time-sync`. `/etc/conf.d/sshd` sets
 `rc_need="localmount"`, so SSH starts after `/userdata` is mounted. The
@@ -293,11 +322,16 @@ app build also builds the static OpenSSL library in
 
 ## Limits
 
-- `http://` and `https://` URLs are supported. HTTPS checks the server
-  certificate and host name against the system CA bundle. It uses OpenSSL
-  1.1.1 from the SDK, built statically into `msd_http`. Redirects between
-  HTTP and HTTPS are followed. The control web server on port 8080 is still
-  plain HTTP.
+- `http://`, `https://`, and `file://` URLs are supported. HTTPS checks the
+  server certificate and host name against the system CA bundle. It uses
+  OpenSSL 1.1.1 from the SDK, built statically into `msd_http`. Redirects
+  between HTTP and HTTPS are followed. The control web server on port 8080
+  is still plain HTTP.
+- `file://` accepts an absolute path on the board: `file:///path/to/file`
+  or `file://localhost/path/to/file`. The path must be a readable regular
+  file, and it is mounted read-only. Percent escapes such as `%20` in the
+  path are decoded. The path is limited to 1023 bytes. Changes to the file
+  while mounted are not supported.
 - The control server has no login/password. Use it on a trusted LAN only.
 - The HTTP server must support `Range` requests for efficient streaming. A
   server that ignores `Range` still works, but each read downloads from the

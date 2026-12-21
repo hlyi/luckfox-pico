@@ -3,7 +3,7 @@
  *
  * Payload format:
  *   {"urls":[{"name":"...","url":"http://...","mode":"cdrom"}],
- *    "last_used":"http://..."}  (http:// or https:// URLs)
+ *    "last_used":"http://..."}  (http://, https://, or file:// URLs)
  *
  * The payload is stored by config_store in msd_http_cfg.a / msd_http_cfg.b.
  */
@@ -211,13 +211,25 @@ static int valid_url(const char *s)
 
 	if (!s || !s[0])
 		return 0;
-	if (strncasecmp(s, "https://", 8) == 0)
-		auth = s + 8;
-	else if (strncasecmp(s, "http://", 7) == 0)
+	if (strncasecmp(s, "file://", 7) == 0) {
 		auth = s + 7;
-	else
+		if (*auth != '/') {
+			if (strncasecmp(auth, "localhost/", 10) == 0)
+				auth += 9;
+			else
+				return 0;
+		}
+		if (auth[0] != '/' || auth[1] == '\0')
+			return 0;
+	} else if (strncasecmp(s, "https://", 8) == 0) {
+		auth = s + 8;
+	} else if (strncasecmp(s, "http://", 7) == 0) {
+		auth = s + 7;
+	} else {
 		return 0;
-	if (*auth == '\0' || *auth == '/' || *auth == '?' || *auth == '#')
+	}
+	if (strncasecmp(s, "file://", 7) != 0 &&
+	    (*auth == '\0' || *auth == '/' || *auth == '?' || *auth == '#'))
 		return 0;
 	len = strlen(s);
 	if (len >= MSD_CONFIG_MAX_URL)
