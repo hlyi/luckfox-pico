@@ -48,7 +48,7 @@ apk add sqlite
 # apk add speedtest-cli
 
 # generate ssh key
-/etc/init.d/sshd checkconfig
+# /etc/init.d/sshd checkconfig
 
 # Remove dev dependency
 sed -i 's/need sysfs dev/need sysfs/' /etc/init.d/hwdrivers

@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+
+description="Prepare SSH configuration and host keys in /userdata"
+
+depend() {
+    need localmount
+    before sshd
+}
+
+start() {
+    ebegin "Preparing SSH configuration in /userdata"
+    /usr/libexec/ssh-setup
+    eend $?
+}

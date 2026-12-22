@@ -7,7 +7,7 @@
 #}
 
 function change_mode() {
-    for f in etc/init.d/ubiattach etc/init.d/networking etc/init.d/time-sync etc/local.d/crond.start usr/bin/iomux etc/init.d/msdhttp usr/libexec/network-config usr/libexec/time-sync usr/libexec/sd-automount usr/sbin/netconfig etc/network/if-up.d/resolv-conf; do
+    for f in etc/init.d/ubiattach etc/init.d/networking etc/init.d/time-sync etc/init.d/ssh-setup etc/local.d/crond.start usr/bin/iomux etc/init.d/msdhttp usr/libexec/network-config usr/libexec/time-sync usr/libexec/sd-automount usr/libexec/ssh-setup usr/libexec/eth-mac usr/sbin/netconfig etc/network/if-up.d/resolv-conf; do
         [ -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/$f ] && chmod +x $RK_PROJECT_PACKAGE_ROOTFS_DIR/$f
     done
     # Alpine base tar omits /var; create dirs needed by sshd, crond, msd_http.
@@ -24,12 +24,18 @@ function change_mode() {
     # DHCP writes the DNS config to /run (tmpfs) and /etc/resolv.conf links there.
     rm -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/resolv.conf
     ln -s ../run/resolv.conf $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/resolv.conf
-    # Rootfs is read-only at boot, so include SSH host keys in the image.
-    for key_type in rsa ecdsa ed25519; do
-        if [ ! -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh/ssh_host_${key_type}_key ]; then
-            ssh-keygen -q -t $key_type -N '' -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh/ssh_host_${key_type}_key
-        fi
-    done
+    # Keep SSH config and host keys on writable /userdata. The rootfs keeps
+    # read-only defaults in /etc/ssh.default; /etc/ssh links to /userdata/etc/ssh.
+    # The ssh-setup service copies defaults and creates host keys at boot.
+    if [ -d $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh ] && [ ! -L $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh ]; then
+        rm -rf $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh.default
+        mv $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh.default
+    fi
+    if [ -d $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh.default ]; then
+        rm -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh.default/ssh_host_*
+    fi
+    rm -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh
+    ln -s /userdata/etc/ssh $RK_PROJECT_PACKAGE_ROOTFS_DIR/etc/ssh
     chmod 755 $RK_PROJECT_PACKAGE_ROOTFS_DIR/var/empty
     rm -rf $RK_PROJECT_PACKAGE_ROOTFS_DIR/var/run
     ln -s ../run $RK_PROJECT_PACKAGE_ROOTFS_DIR/var/run

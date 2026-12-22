@@ -2264,7 +2264,7 @@ static int get_param(const char *str, const char *name, char *out, size_t outsz)
 static const char g_page_html[] =
 "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
 "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-"<title>Luckfox Remote Media</title>"
+"<title>DiskEmu Remote Media</title>"
 "<style>"
 "body{font-family:sans-serif;max-width:760px;margin:1em auto;padding:0 1em}"
 "table{width:100%;border-collapse:collapse}"
@@ -2274,7 +2274,7 @@ static const char g_page_html[] =
 "input[type=text]{width:100%;max-width:520px;box-sizing:border-box}"
 "#edit-box{border:1px solid #ccc;padding:0 1em 1em;margin:1em 0}"
 "</style></head><body>"
-"<h2>Luckfox Remote Media</h2>"
+"<h2>DiskEmu Remote Media</h2>"
 "<div id=\"status\">Loading...</div>"
 "<p id=\"stop-row\" style=\"display:none\"><button id=\"stop-media\" type=\"button\">Unmount</button></p>"
 "<h3>Available URLs</h3>"
