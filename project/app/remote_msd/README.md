@@ -29,7 +29,9 @@ HTTP(S) server <-- Range GETs -- msd_http <-- /dev/nbd0 -- usb gadget --USB--> P
    `pread()` on the board and do not use the network or cache.
 4. It configures the USB mass storage gadget in configfs with
    `lun.0/file=/dev/nbd0`, `ro=1`, and `cdrom=1` (CD-ROM) or `cdrom=0`
-   (disk). Then it binds the gadget to the UDC.
+   (disk). Then it binds the gadget to the UDC. The host shows the device
+   name as `DiskEmu` / `Net CD-ROM` (or `Net USB Disk`) / `0100`. These are
+   the USB strings and the SCSI inquiry string (`lun.0/inquiry_string`).
 5. The RJ45 port is brought up on `eth0` by Alpine networking. DHCP is the
    default. A static IPv4 address can be saved in `/userdata/network.conf`
    with `netconfig` (see "Network configuration and time sync").
