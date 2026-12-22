@@ -187,7 +187,7 @@ Runtime files use tmpfs:
 
 | Path | Use |
 |------|-----|
-| `/run` | tmpfs. Holds `msd_http.pid`, `msd_http.log`, `resolv.conf`, `network.interfaces`, `network-config.log`, `time-sync.log`, `sd-automount.log`, and `sdcard-mount.dev`. `/var/run` links to `/run`. |
+| `/run` | tmpfs. Holds `msd_http.pid`, `msd_http.log`, `resolv.conf`, `network.interfaces`, `network-config.log`, `eth-mac.log`, `ssh-setup.log`, `time-sync.log`, `sd-automount.log`, and `sdcard-mount.dev`. `/var/run` links to `/run`. |
 | `/tmp` | tmpfs, mode `1777`. |
 | `/etc/resolv.conf` | Symlink to `../run/resolv.conf`. `udhcpc` and static `ifup` hooks write DNS to `/run/resolv.conf`. |
 | `/etc/network/interfaces` | Default DHCP configuration. It is not changed by the static IP option. |
@@ -198,10 +198,36 @@ Runtime files use tmpfs:
 - Creates `/tmp`, `/var/log`, `/var/empty`, `/var/spool/cron`, and `/lib/modules`.
 - Links `/var/run` to `/run` and `/var/spool/cron/crontabs` to `/etc/crontabs`.
 - Links `/etc/resolv.conf` to `/run/resolv.conf`.
-- Generates SSH host keys in `/etc/ssh/ssh_host_*` if they are missing.
+- Moves the default SSH files to `/etc/ssh.default`, removes any host keys from it, and links `/etc/ssh` to `/userdata/etc/ssh`.
 - Clears `/etc/modules`, because the drivers are built in.
 - Installs `/usr/bin/msd_http`.
 - Creates `/userdata` and `/mnt/sdcard` as mount points.
+
+### SSH configuration in userdata
+
+`/etc/ssh` is a symlink to `/userdata/etc/ssh`. SSH configuration and host
+keys are kept on the writable `/userdata` partition, so they persist across
+firmware updates and each device can have its own host keys.
+
+The default files (`moduli`, `ssh_config`, `sshd_config`, `ssh_config.d`,
+`sshd_config.d`) are kept in the read-only `/etc/ssh.default`. The
+`ssh-setup` service runs at boot after `localmount` and before `sshd`. It
+uses `/usr/libexec/ssh-setup`:
+
+- If `/userdata/etc/ssh` is missing, it creates the directory. If the path is
+  not a directory, it moves the path to `/userdata/etc/ssh.invalid`.
+- It copies missing default files from `/etc/ssh.default`. Existing files
+  are kept.
+- It checks each host key (`rsa`, `ecdsa`, `ed25519`). Missing or invalid keys
+  are generated with `ssh-keygen`; an invalid key is moved to
+  `ssh_host_<type>_key.bad`.
+- It checks `/userdata/etc/ssh/sshd_config` with `sshd -t`. If the file is
+  invalid, it is moved to `sshd_config.bak` and the default config is
+  restored.
+- Messages go to `/run/ssh-setup.log`.
+
+To reset SSH configuration and host keys, remove `/userdata/etc/ssh` and
+reboot. The service creates the defaults and new host keys on the next boot.
 
 ### SD card auto-mount
 
@@ -222,10 +248,9 @@ the boot runlevel after `/proc`, `/sys`, and `/dev` are mounted.
 `/etc/fstab` also has `/dev/mmcblk1p1 /mnt/sdcard auto noauto,ro 0 0` for
 manual mounts. The SDMMC host is `mmc1`, so the card is `/dev/mmcblk1`.
 
-The log is lost on reboot. All devices built from the same rootfs share the
-same SSH host keys. To make new keys, remove
-`output/out/rootfs_uclibc_rv1106/etc/ssh/ssh_host_*` and run
-`./build.sh firmware`.
+Mount logs are lost on reboot. SSH host keys are not in the image; they are
+generated on first boot in `/userdata/etc/ssh`. To make new SSH host keys,
+remove `/userdata/etc/ssh/ssh_host_*` and reboot.
 
 ## Network configuration and time sync
 
@@ -235,12 +260,13 @@ same SSH host keys. To make new keys, remove
 the boot runlevel and attaches the userdata MTD partition before
 `localmount`. The `localmount` service mounts `/userdata` from
 `/etc/fstab`. Services that need userdata declare `need localmount`:
-`networking`, `msdhttp`, `sshd`, and `time-sync`. `/etc/conf.d/sshd` sets
-`rc_need="localmount"`, so SSH starts after `/userdata` is mounted. The
-`networking` service runs `/usr/libexec/network-config` after `/userdata` is
-mounted. `local` (`/etc/local.d/crond.start`) runs after the default
-services. So `/userdata` is mounted before network configuration, msd_http,
-SSH, time sync, and cron.
+`networking`, `msdhttp`, `time-sync`, and `ssh-setup`. `/etc/conf.d/sshd`
+sets `rc_need="localmount ssh-setup"`, and `ssh-setup` runs before `sshd`,
+so SSH starts after `/userdata` is mounted and `/userdata/etc/ssh` is
+prepared. The `networking` service runs `/usr/libexec/network-config` and
+`/usr/libexec/eth-mac` after `/userdata` is mounted. `local`
+(`/etc/local.d/crond.start`) runs after the default services. So `/userdata`
+is mounted before network configuration, msd_http, SSH, time sync, and cron.
 
 ### DHCP and optional static IP
 
@@ -287,6 +313,20 @@ After a manual edit, run `/usr/libexec/network-config` before
 `rc-service networking restart`, or reboot. Static DNS is written to
 `/run/resolv.conf` by `/etc/network/if-up.d/resolv-conf`. DHCP DNS is
 written by `udhcpc`.
+
+### Optional MAC address
+
+If `/userdata/etc/etheraddr` exists, `/usr/libexec/eth-mac` sets the MAC
+address of `eth0` to the address in the file. The `networking` service runs
+it before `ifup`, so the custom MAC is used for DHCP and static mode.
+
+- Put one MAC address in the file, for example
+  `AA:BB:CC:DD:EE:FF` (case-insensitive; `-` separators are also accepted).
+- Empty, unreadable, or invalid addresses are ignored. The current MAC is
+  kept and a message is written to `/run/eth-mac.log`.
+- If the file is absent, the hardware MAC is used.
+- To change the MAC, edit or delete `/userdata/etc/etheraddr` and run
+  `rc-service networking restart` or reboot.
 
 ### Automatic NTP time sync
 

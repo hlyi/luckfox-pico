@@ -73,6 +73,11 @@ start() {
 			ewarn "network-config failed, see /run/network-config.log"
 		fi
 	fi
+	if [ -x /usr/libexec/eth-mac ]; then
+		if ! /usr/libexec/eth-mac >/dev/null 2>&1; then
+			ewarn "eth-mac failed, see /run/eth-mac.log"
+		fi
+	fi
 	use_active_config
 	for iface in $(find_ifaces); do
 		local r=0

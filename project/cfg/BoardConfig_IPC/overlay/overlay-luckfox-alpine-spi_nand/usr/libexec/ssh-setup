@@ -1,0 +1,118 @@
+#!/bin/sh
+# Keep SSH configuration and host keys on /userdata so they persist and are
+# writable while the rootfs stays read-only. /etc/ssh links to this directory.
+# Existing valid files are kept; missing files are copied from /etc/ssh.default.
+# Missing or invalid host keys are generated. An invalid sshd_config is backed
+# up and the default is restored.
+
+DATA_ROOT="${SSH_DATA_ROOT:-/userdata}"
+DIR="${SSH_DIR:-$DATA_ROOT/etc/ssh}"
+DEFAULT_DIR="${SSH_DEFAULT_DIR:-/etc/ssh.default}"
+LOG="${SSH_SETUP_LOG:-/run/ssh-setup.log}"
+SSHD="${SSHD_BIN:-/usr/sbin/sshd}"
+SSH_KEYGEN="${SSH_KEYGEN_BIN:-/usr/bin/ssh-keygen}"
+
+log() {
+    echo "ssh-setup: $*" >&2
+    printf '%s\n' "ssh-setup: $*" >> "$LOG" 2>/dev/null || true
+}
+
+logdir=${LOG%/*}
+[ -n "$logdir" ] || logdir=/
+mkdir -p "$logdir" 2>/dev/null || true
+
+if [ -e "$DIR" ] && [ ! -d "$DIR" ]; then
+    backup="${DIR}.invalid"
+    rm -rf "$backup" 2>/dev/null
+    if mv "$DIR" "$backup" 2>/dev/null; then
+        log "$DIR was not a directory; moved to $backup"
+    else
+        log "$DIR is not a directory and cannot be moved"
+        exit 1
+    fi
+fi
+
+if [ ! -d "$DIR" ]; then
+    if mkdir -p "$DIR"; then
+        log "created $DIR"
+    else
+        log "cannot create $DIR"
+        exit 1
+    fi
+fi
+chmod 755 "$DIR" 2>/dev/null || true
+
+if [ -d "$DEFAULT_DIR" ]; then
+    for src in "$DEFAULT_DIR"/*; do
+        [ -e "$src" ] || continue
+        name=${src##*/}
+        case "$name" in
+            ssh_host_*) continue ;;
+        esac
+        dst="$DIR/$name"
+        if [ ! -e "$dst" ]; then
+            if cp -a "$src" "$dst"; then
+                log "copied default $name"
+            else
+                log "failed to copy default $name"
+            fi
+        fi
+    done
+fi
+
+if [ ! -f "$DIR/sshd_config" ]; then
+    log "missing $DIR/sshd_config"
+    exit 1
+fi
+
+umask 077
+rc=0
+for key_type in rsa ecdsa ed25519; do
+    key="$DIR/ssh_host_${key_type}_key"
+    if [ -f "$key" ]; then
+        chmod 600 "$key" 2>/dev/null || true
+        if "$SSH_KEYGEN" -y -f "$key" >/dev/null 2>&1; then
+            continue
+        fi
+        backup="${key}.bad"
+        rm -f "$backup" 2>/dev/null
+        mv "$key" "$backup" 2>/dev/null || rm -f "$key"
+        rm -f "${key}.pub"
+        log "invalid $key_type host key; moved to $backup"
+    fi
+    log "generating $key_type host key"
+    rm -f "$key" "${key}.pub"
+    if ! "$SSH_KEYGEN" -q -t "$key_type" -N '' -f "$key" >> "$LOG" 2>&1; then
+        log "failed to generate $key_type host key"
+        rc=1
+    fi
+done
+chmod 600 "$DIR"/ssh_host_*_key 2>/dev/null || true
+chmod 644 "$DIR"/ssh_host_*_key.pub 2>/dev/null || true
+
+if ! "$SSHD" -t -f "$DIR/sshd_config" >/dev/null 2>&1; then
+    log "invalid $DIR/sshd_config; using default configuration"
+    if [ -f "$DEFAULT_DIR/sshd_config" ]; then
+        if [ -e "$DIR/sshd_config" ]; then
+            mv "$DIR/sshd_config" "$DIR/sshd_config.bak" 2>/dev/null || \
+                rm -f "$DIR/sshd_config"
+        fi
+        if cp -a "$DEFAULT_DIR/sshd_config" "$DIR/sshd_config"; then
+            if ! "$SSHD" -t -f "$DIR/sshd_config" >/dev/null 2>&1; then
+                log "default sshd_config still fails sshd -t"
+                rc=1
+            fi
+        else
+            log "failed to restore default sshd_config"
+            rc=1
+        fi
+    else
+        log "no default sshd_config in $DEFAULT_DIR"
+        rc=1
+    fi
+fi
+
+if [ "$rc" = 0 ]; then
+    log "using SSH configuration in $DIR"
+fi
+exit "$rc"

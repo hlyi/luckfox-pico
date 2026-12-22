@@ -1,7 +1,8 @@
 # Configuration for /etc/init.d/sshd
 
-# Wait for local filesystems, including /userdata, before SSH starts.
-rc_need="localmount"
+# Wait for local filesystems, including /userdata, and prepare /userdata/etc/ssh
+# before SSH starts.
+rc_need="localmount ssh-setup"
 
 # Path of sshd_config file.
 #cfgfile="/etc/ssh/sshd_config"
