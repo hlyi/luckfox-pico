@@ -1546,10 +1546,10 @@ static int gadget_setup(struct Gadget *g, const char *name,
 	if (write_file_str(p, "luckfox001") < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "strings/0x409/manufacturer");
-	if (write_file_str(p, "Luckfox") < 0)
+	if (write_file_str(p, "DiskEmu") < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "strings/0x409/product");
-	if (write_file_str(p, disk ? "Remote USB Disk" : "Remote CD-ROM") < 0)
+	if (write_file_str(p, disk ? "Net USB Disk" : "Net CD-ROM") < 0)
 		goto fail;
 
 	gadget_path(g, p, sizeof(p), "configs/c.1");
@@ -1559,7 +1559,7 @@ static int gadget_setup(struct Gadget *g, const char *name,
 	if (make_dir(p) < 0)
 		goto fail;
 	gadget_path(g, p, sizeof(p), "configs/c.1/strings/0x409/configuration");
-	if (write_file_str(p, disk ? "Remote USB Disk" : "Remote CD-ROM") < 0)
+	if (write_file_str(p, disk ? "Net USB Disk" : "Net CD-ROM") < 0)
 		goto fail;
 
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0");
@@ -1580,6 +1580,17 @@ static int gadget_setup(struct Gadget *g, const char *name,
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0/lun.0/removable");
 	if (write_file_str(p, disk ? "0" : "1") < 0)
 		goto fail;
+	/* SCSI INQUIRY: 8 byte vendor, 16 byte product, 4 byte revision. */
+	{
+		char inquiry[32];
+		snprintf(inquiry, sizeof(inquiry), "%-8s%-16s%-4s",
+			 "DiskEmu", disk ? "Net USB Disk" : "Net CD-ROM",
+			 "0100");
+		gadget_path(g, p, sizeof(p),
+			    "functions/mass_storage.0/lun.0/inquiry_string");
+		if (write_file_str(p, inquiry) < 0)
+			goto fail;
+	}
 	gadget_path(g, p, sizeof(p), "functions/mass_storage.0/lun.0/file");
 	if (write_file_str(p, nbd_dev) < 0)
 		goto fail;
