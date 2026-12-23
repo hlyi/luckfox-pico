@@ -380,12 +380,15 @@ app build also builds the static OpenSSL library in
   start of the file.
 - Mounting blocks the control server while the URL is probed (up to 20 s
   connect/read timeout per HTTP request).
-- CD-ROM mode needs an ISO9660 or UDF filesystem. The size is limited to
-  about 700 MB by the USB mass storage gadget (2048-byte sectors,
-  256*60*75 - 1 max). Media smaller than 300 CD sectors (~600 KB) is
-  rejected.
+- CD-ROM mode needs an ISO9660 or UDF filesystem. Media smaller than 300 CD
+  sectors (~600 KB) is rejected. Images of 2.2 GiB or more are exposed to
+  the PC as DVD-ROM, with 2048-byte sectors. This lets Windows installation
+  ISOs larger than 2.2 GiB boot; the kernel gadget driver includes the DVD
+  emulation support.
 - USB disk mode exposes the raw bytes with `cdrom=0` and `ro=1`. It supports
-  raw `.img` files with a partition table and images larger than 700 MB. The
-  PC must support the filesystem in the image. On 32-bit ARM, NBD limits the
-  image size to 2 TiB (512-byte blocks).
-- The host sees read-only media; writes are rejected.
+  raw `.img` files with a partition table and images larger than the CD-ROM
+  limit. The PC must support the filesystem in the image. On 32-bit ARM, NBD
+  limits the image size to 2 TiB (512-byte blocks).
+- The host sees read-only media; writes are rejected. Booting an installed
+  Windows from a disk image (Windows To Go) needs a writable disk, so it is
+  not supported. Windows setup/PE from a CD-ROM or DVD image is read-only.
