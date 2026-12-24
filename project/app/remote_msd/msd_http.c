@@ -877,14 +877,54 @@ static int http_fetch_range(struct Url *u, struct Conn *c, long long off,
 	return -1;
 }
 
+/*
+ * Send a HEAD or GET request and follow redirects.
+ * Returns 0 with the final response in *r, -1 on transport error, or -2 on a
+ * bad or looping redirect.
+ */
+static int http_probe_request(struct Url *u, struct Conn *c, int head,
+			      struct HttpResponse *r)
+{
+	int redirects;
+
+	for (redirects = 0; redirects <= 6; redirects++) {
+		if (conn_open(c, u) < 0)
+			return -1;
+		if (http_send_request(c, u, head, 0, 0) < 0) {
+			conn_close(c);
+			return -1;
+		}
+		if (http_read_response(c, r) < 0) {
+			conn_close(c);
+			return -1;
+		}
+		if ((r->status == 301 || r->status == 302 || r->status == 303 ||
+		     r->status == 307 || r->status == 308) && r->location[0]) {
+			conn_close(c);
+			if (url_apply_redirect(u, r->location) < 0) {
+				log_msg("bad redirect location: %s", r->location);
+				set_media_error("bad redirect location from %s", u->host);
+				return -2;
+			}
+			continue;
+		}
+		return 0;
+	}
+	conn_close(c);
+	log_msg("too many redirects for %s%s", u->host, u->path);
+	set_media_error("too many redirects for %s", u->host);
+	return -2;
+}
+
 static int http_probe_size(struct Url *u, struct Conn *c, long long *size)
 {
 	struct HttpResponse r;
+	int rc;
 
 	g_media_error[0] = '\0';
 	conn_close(c);
-	if (conn_open(c, u) == 0 && http_send_request(c, u, 1, 0, 0) == 0 &&
-	    http_read_response(c, &r) == 0) {
+	rc = http_probe_request(u, c, 1, &r);
+	if (rc == 0) {
 		if (r.status == 200 && r.content_length > 0) {
 			*size = r.content_length;
 			conn_close(c);
@@ -896,21 +936,16 @@ static int http_probe_size(struct Url *u, struct Conn *c, long long *size)
 			return 0;
 		}
 	}
-	if (!g_media_error[0] && c->fd >= 0)
-		set_media_error("HTTP HEAD request failed for %s", u->host);
+	if (rc == -2)
+		return -1;
 	/* HEAD not usable: try a 1-byte range GET. */
 	conn_close(c);
-	if (conn_open(c, u) < 0)
+	rc = http_probe_request(u, c, 0, &r);
+	if (rc == -2)
 		return -1;
-	if (http_send_request(c, u, 0, 0, 0) < 0) {
+	if (rc < 0) {
 		if (!g_media_error[0])
 			set_media_error("HTTP GET request failed for %s", u->host);
-		conn_close(c);
-		return -1;
-	}
-	if (http_read_response(c, &r) < 0) {
-		if (!g_media_error[0])
-			set_media_error("HTTP response failed for %s", u->host);
 		conn_close(c);
 		return -1;
 	}
