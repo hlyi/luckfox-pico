@@ -145,7 +145,12 @@ static struct dentry *nbd_dbg_dir;
 #define NBD_DEF_BLKSIZE 1024
 
 static unsigned int nbds_max = 16;
-static int max_part = 16;
+/*
+ * The remote_msd NBD device is used as a whole-disk backing store for the
+ * USB gadget.  Do not let the kernel scan it for partitions: the scan can
+ * issue reads after NBD_DISCONNECT and report I/O errors during teardown.
+ */
+static int max_part;
 static int part_shift;
 
 static int nbd_dev_dbg_init(struct nbd_device *nbd);
@@ -2506,4 +2511,4 @@ MODULE_LICENSE("GPL");
 module_param(nbds_max, int, 0444);
 MODULE_PARM_DESC(nbds_max, "number of network block devices to initialize (default: 16)");
 module_param(max_part, int, 0444);
-MODULE_PARM_DESC(max_part, "number of partitions per device (default: 16)");
+MODULE_PARM_DESC(max_part, "number of partitions per device (default: 0)");

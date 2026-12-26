@@ -1,0 +1,43 @@
+#!/bin/sh
+#
+# Start BusyBox crond for /etc/crontabs.
+
+DAEMON="/usr/sbin/crond"
+PIDFILE="/run/crond.pid"
+CRONTABS="/etc/crontabs"
+
+start() {
+    printf "Starting crond: "
+    if [ ! -x "$DAEMON" ]; then
+        echo "SKIP (crond not installed)"
+        return 0
+    fi
+    mkdir -p "$CRONTABS"
+    start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- -c "$CRONTABS" -l 8
+    if [ $? -eq 0 ]; then
+        echo "OK"
+    else
+        echo "FAIL"
+        return 1
+    fi
+}
+
+stop() {
+    printf "Stopping crond: "
+    if [ -f "$PIDFILE" ]; then
+        start-stop-daemon -K -p "$PIDFILE" 2>/dev/null
+    fi
+    rm -f "$PIDFILE"
+    echo "OK"
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart|reload) stop; start ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|reload}"
+        exit 1
+        ;;
+esac
+exit $?

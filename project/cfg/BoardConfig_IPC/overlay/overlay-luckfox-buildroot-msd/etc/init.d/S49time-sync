@@ -1,0 +1,58 @@
+#!/bin/sh
+#
+# NTP time sync (fast retry until synced, then every 6 hours)
+
+DAEMON="/usr/libexec/time-sync"
+PIDFILE="/run/time-sync.pid"
+
+is_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start() {
+    printf "Starting NTP time sync: "
+    if is_running; then
+        echo "OK (already running)"
+        return 0
+    fi
+    rm -f "$PIDFILE"
+    if start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON"; then
+        echo "OK"
+    else
+        echo "FAIL"
+        return 1
+    fi
+}
+
+stop() {
+    printf "Stopping NTP time sync: "
+    if [ -f "$PIDFILE" ]; then
+        start-stop-daemon -K -p "$PIDFILE" --retry TERM/5/KILL/5 2>/dev/null || \
+            killall time-sync 2>/dev/null
+    fi
+    rm -f "$PIDFILE"
+    echo "OK"
+}
+
+status() {
+    if is_running; then
+        echo "time-sync running (PID $(cat "$PIDFILE"))"
+        return 0
+    fi
+    echo "time-sync stopped"
+    return 1
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart|reload) stop; start ;;
+    status) status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac
+exit $?

@@ -1549,10 +1549,11 @@ static int android_setup(struct usb_gadget *gadget,
 	int value = -EOPNOTSUPP;
 	struct usb_function_instance *fi;
 
-	if (!android_device)
+	cdev = get_gadget_data(gadget);
+	if (!cdev)
 		return 0;
 
-	gi = dev_get_drvdata(android_device);
+	gi = container_of(cdev, struct gadget_info, cdev);
 	spin_lock_irqsave(&gi->spinlock, flags);
 	cdev = get_gadget_data(gadget);
 	if (!cdev || gi->unbind) {
@@ -1797,6 +1798,8 @@ static int android_device_create(struct gadget_info *gi)
 
 		err = device_create_file(gi->dev, attr);
 		if (err) {
+			if (android_device == gi->dev)
+				android_device = NULL;
 			device_destroy(gi->dev->class,
 				       gi->dev->devt);
 			return err;
@@ -1811,6 +1814,14 @@ static void android_device_destroy(struct gadget_info *gi)
 	struct device_attribute **attrs;
 	struct device_attribute *attr;
 
+	/*
+	 * android_device is used by create_function_device(), but android_setup()
+	 * must not use it after the gadget has been destroyed.  Clear it before
+	 * the device is released so a new gadget does not inherit a stale pointer.
+	 */
+	if (android_device == gi->dev)
+		android_device = NULL;
+	cancel_work_sync(&gi->work);
 	attrs = android_usb_attributes;
 	while ((attr = *attrs++))
 		device_remove_file(gi->dev, attr);

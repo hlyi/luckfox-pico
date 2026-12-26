@@ -14,8 +14,8 @@ function lf_rm() {
 # remove unused files
 function remove_data()
 {
-    lf_rm $RK_PROJECT_PACKAGE_USERDATA_DIR/*.sh
-    lf_rm $RK_PROJECT_PACKAGE_USERDATA_DIR/*.bmp
+    lf_rm "$RK_PROJECT_PACKAGE_USERDATA_DIR"/*.sh
+    lf_rm "$RK_PROJECT_PACKAGE_USERDATA_DIR"/*.bmp
 }
 
 #=========================

@@ -1,0 +1,84 @@
+#!/bin/sh
+# Auto-mount an SD card read-only at /mnt/sdcard and unmount it on removal.
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+MOUNT_POINT="/mnt/sdcard"
+STATE_FILE="/run/sdcard-mount.dev"
+LOG_FILE="/run/sd-automount.log"
+
+log() {
+	echo "$(/bin/date '+%Y-%m-%d %H:%M:%S') sd-automount: $*" >> "$LOG_FILE" 2>/dev/null
+}
+
+mounted_on_target() {
+	grep -q " $MOUNT_POINT " /proc/mounts 2>/dev/null
+}
+
+device_is_mounted() {
+	awk -v dev="/dev/$1" '$1 == dev { found = 1 } END { exit !found }' /proc/mounts 2>/dev/null
+}
+
+action="$1"
+dev="$2"
+
+case "$action" in
+add)
+	[ -n "$dev" ] || exit 0
+	case "$dev" in
+		mmcblk*) ;;
+		*) exit 0 ;;
+	esac
+
+	# Only handle SD cards, not internal eMMC or SDIO devices.
+	base_dev=$(printf '%s' "$dev" | sed 's/p[0-9][0-9]*$//')
+	type_file="/sys/block/$base_dev/device/type"
+	if [ -r "$type_file" ]; then
+		mmc_type=$(cat "$type_file" 2>/dev/null)
+		case "$mmc_type" in
+			MMC|SDIO)
+				log "skip /dev/$dev: mmc type is $mmc_type"
+				exit 0
+				;;
+		esac
+	fi
+
+	if device_is_mounted "$dev"; then
+		log "$dev is already mounted"
+		exit 0
+	fi
+	if mounted_on_target; then
+		log "$MOUNT_POINT is already mounted; skip $dev"
+		exit 0
+	fi
+
+	[ -d "$MOUNT_POINT" ] || mkdir -p "$MOUNT_POINT" 2>/dev/null
+
+	# BusyBox blkid cannot report the filesystem type here, so try the
+	# supported filesystems directly. The ext4 driver handles ext2/3 too.
+	for mount_type in vfat exfat ext4; do
+		if /bin/mount -t "$mount_type" -o ro,noatime,nosuid,nodev "/dev/$dev" "$MOUNT_POINT" >> "$LOG_FILE" 2>&1; then
+			echo "$dev" > "$STATE_FILE"
+			log "mounted /dev/$dev ($mount_type) read-only on $MOUNT_POINT"
+			exit 0
+		fi
+	done
+	log "failed to mount /dev/$dev (tried vfat, exfat, ext4) on $MOUNT_POINT"
+	;;
+remove)
+	[ -n "$dev" ] || exit 0
+	[ -f "$STATE_FILE" ] || exit 0
+	mounted_dev=$(cat "$STATE_FILE" 2>/dev/null)
+	[ -n "$mounted_dev" ] || exit 0
+
+	base_dev="${mounted_dev%p*}"
+	if [ "$dev" != "$mounted_dev" ] && [ "$dev" != "$base_dev" ]; then
+		exit 0
+	fi
+
+	if mounted_on_target; then
+		/bin/umount -l "$MOUNT_POINT" >> "$LOG_FILE" 2>&1 || true
+		log "unmounted $MOUNT_POINT after removal of $dev"
+	fi
+	rm -f "$STATE_FILE"
+	;;
+esac

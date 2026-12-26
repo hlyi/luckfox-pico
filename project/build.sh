@@ -81,6 +81,8 @@ OTA_SCRIPT_PATH=$RK_PROJECT_PATH_RAMDISK
 ENV_CFG_FILE=$RK_PROJECT_OUTPUT_IMAGE/.env.txt
 ENV_SIZE=""
 ENV_OFFSET=""
+MACADDRFILE="$SDK_ROOT_DIR/.macaddr"
+MACADDR=""
 
 ################################################################################
 # Public Configure
@@ -317,7 +319,6 @@ function choose_target_board() {
 	echo -e "${C_GREEN} "${space8}选择系统版本:"${C_NORMAL}"
 
 	if (("$BM_INDEX" == 1)); then
-		echo "${space8}${space8}[0] Buildroot "
 		read -p "Which would you like? [0][default:0]: " SYS_INDEX
 		MAX_SYS_INDEX=0
 	elif (("$BM_INDEX" == 0)); then
@@ -377,6 +378,12 @@ function build_select_board() {
 	ln -rfs $TARGET_PRODUCT_DIR/$RK_BUILD_TARGET_BOARD $BOARD_CONFIG
 	#cp $TARGET_PRODUCT_DIR/$RK_BUILD_TARGET_BOARD $BOARD_CONFIG
 	msg_info "switching to board: $(realpath $BOARD_CONFIG)"
+
+	if [ ! -f $MACADDRFILE ]; then
+		echo $(printf '%02x' $((0x$(od /dev/urandom -N1 -t x1 -An | cut -c 2-) & 0xFE | 0x02)); od /dev/urandom -N5 -t x1 -An | sed 's/ /:/g') > $MACADDRFILE
+	fi
+	MACADDR=$(cat $MACADDRFILE)
+	msg_info "Ethernet address is $MACADDR"
 
 	if [ "$1" = "LUNCH-FORCE" ]; then
 		finish_build
@@ -594,7 +601,7 @@ function build_check_power_domain() {
 
 function build_tool() {
 	test -d ${SDK_SYSDRV_DIR} && make pctools -C ${SDK_SYSDRV_DIR}
-	if [ $LF_ENABLE_SPI_NAND_FAST_BOOT == "y" ]; then
+	if [ "$LF_ENABLE_SPI_NAND_FAST_BOOT" == "y" ]; then
 		cp -fa $PROJECT_TOP_DIR/sfc_scripts/mk-fitimage.sh $RK_PROJECT_PATH_PC_TOOLS
 		cp -fa $PROJECT_TOP_DIR/sfc_scripts/compress_tool $RK_PROJECT_PATH_PC_TOOLS
 		cp -fa $PROJECT_TOP_DIR/sfc_scripts/mk-tftp_sd_update.sh $RK_PROJECT_PATH_PC_TOOLS
@@ -775,6 +782,12 @@ function build_env() {
 
 	echo "$SYS_BOOTARGS" >>$ENV_CFG_FILE
 	echo "sd_parts=mmcblk0:16K@512(env),512K@32K(idblock),4M(uboot)" >>$ENV_CFG_FILE
+	if [ -f $MACADDRFILE ]; then
+		MACADDR=$(cat $MACADDRFILE)
+	fi
+	if [ "$MACADDR" != "" ]; then
+		echo "ethaddr=$MACADDR" >>$ENV_CFG_FILE
+	fi
 	# build env.img
 	$RK_PROJECT_PATH_PC_TOOLS/mkenvimage -s $ENV_SIZE -p 0x0 -o $env_cfg_img $ENV_CFG_FILE
 	chmod +r $env_cfg_img
@@ -1905,7 +1918,7 @@ case \$bootmedium in
 					echo "try to make volume: \$ubi_vol ..."
 					ubimkvol \$ubi_dev -N \$partname -s \$((avail_eraseblocks*eraseblock_size))
 				fi
-				mount -t \$part_fstype \$ubi_vol \$mountpt
+				mount -t \$part_fstype -o noatime \$ubi_vol \$mountpt
 			fi
 		elif [ "\$part_fstype" = "squashfs" ]; then
 			part_no=\$(echo \$part_realdev | grep -oE "[0-9]*$")
@@ -2170,6 +2183,9 @@ function __GET_TARGET_PARTITION_FS_TYPE() {
 __GET_BOOTARGS_FROM_BOARD_CFG() {
 	if [ -n "$RK_BOOTARGS_CMA_SIZE" ]; then
 		SYS_BOOTARGS="$SYS_BOOTARGS rk_dma_heap_cma=$RK_BOOTARGS_CMA_SIZE"
+	fi
+	if [ -n "$RK_BOOTARGS_EXTRA" ]; then
+		SYS_BOOTARGS="$SYS_BOOTARGS $RK_BOOTARGS_EXTRA"
 	fi
 }
 
@@ -2573,8 +2589,8 @@ function build_firmware() {
 		rm -rf $RK_PROJECT_PACKAGE_OEM_DIR
 	fi
 
-	__RUN_POST_BUILD_SCRIPT
 	post_overlay
+	__RUN_POST_BUILD_SCRIPT
 
 	if [ -n "$GLOBAL_INITRAMFS_BOOT_NAME" ]; then
 		build_mkimg boot $RK_PROJECT_PACKAGE_ROOTFS_DIR

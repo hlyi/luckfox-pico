@@ -1,0 +1,99 @@
+#!/bin/sh
+#
+# Configure eth0 from /userdata/network.conf (static) or use DHCP.
+# Static settings are validated by /usr/libexec/network-config.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+IFACE="eth0"
+UDPIDFILE="/run/udhcpc.eth0.pid"
+RESOLV_CONF="/run/resolv.conf"
+
+usage() {
+    echo "Usage: $0 {start|stop|restart|reload}"
+}
+
+stop_udhcpc() {
+    if [ -f "$UDPIDFILE" ]; then
+        pid=$(cat "$UDPIDFILE" 2>/dev/null)
+        if [ -n "$pid" ]; then
+            kill "$pid" 2>/dev/null
+            sleep 1
+            kill -9 "$pid" 2>/dev/null
+        fi
+        rm -f "$UDPIDFILE"
+    fi
+}
+
+start() {
+    printf "Starting network: "
+    mkdir -p /run/network
+
+    if [ -x /usr/libexec/eth-mac ]; then
+        /usr/libexec/eth-mac >/dev/null 2>&1 || true
+    fi
+    if [ -x /usr/libexec/network-config ]; then
+        /usr/libexec/network-config >/dev/null 2>&1 || true
+    fi
+
+    MODE=dhcp
+    ADDRESS=
+    GATEWAY=
+    DNS=
+    [ -r /run/network.conf ] && . /run/network.conf
+
+    ip link set dev lo up 2>/dev/null
+    if ! ip link set dev "$IFACE" up 2>/dev/null; then
+        echo "FAIL ($IFACE not found)"
+        return 1
+    fi
+    ip addr flush dev "$IFACE" 2>/dev/null
+
+    if [ "$MODE" = static ] && [ -n "$ADDRESS" ]; then
+        if ! ip addr add "$ADDRESS" dev "$IFACE"; then
+            echo "FAIL (cannot set $ADDRESS)"
+            return 1
+        fi
+        if [ -n "$GATEWAY" ]; then
+            ip route del default 2>/dev/null
+            ip route add default via "$GATEWAY" dev "$IFACE" || true
+        fi
+        {
+            for ns in $DNS; do
+                echo "nameserver $ns"
+            done
+        } > "$RESOLV_CONF"
+        chmod 644 "$RESOLV_CONF" 2>/dev/null || true
+        echo "OK (static $ADDRESS)"
+    else
+        udhcpc -i "$IFACE" -p "$UDPIDFILE" -b -T 1 -t 1 -A 1 \
+            -s /usr/share/udhcpc/default.script >/dev/null 2>&1
+        echo "OK (DHCP)"
+    fi
+    return 0
+}
+
+stop() {
+    printf "Stopping network: "
+    stop_udhcpc
+    ip addr flush dev "$IFACE" 2>/dev/null
+    ip link set dev "$IFACE" down 2>/dev/null
+    echo "OK"
+}
+
+case "$1" in
+    start)
+        start
+        ;;
+    stop)
+        stop
+        ;;
+    restart|reload)
+        stop
+        start
+        ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
+exit $?

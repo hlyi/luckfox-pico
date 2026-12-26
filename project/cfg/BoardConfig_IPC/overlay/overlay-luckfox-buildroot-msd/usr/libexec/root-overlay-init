@@ -1,0 +1,33 @@
+#!/bin/sh
+#
+# Mount the read-only UBIFS root under a tmpfs overlay, switch root to the
+# overlay, then start BusyBox init. The old root stays read-only and all
+# root filesystem writes go to the tmpfs upper layer.
+#
+# This file is installed as /sbin/init by luckfox-buildroot-msd-post.sh.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# mount(8) reads /etc/mtab (a link to /proc/self/mounts).
+mount -t proc proc /proc 2>/dev/null || true
+
+# Mount the UBIFS root read-only even if the boot arguments say rw.
+mount -o remount,ro / 2>/dev/null || true
+
+if mount --bind / /run/root-lower &&
+   mount -t tmpfs -o mode=0755,size=32M tmpfs /run/root-upper &&
+   mkdir -p /run/root-upper/upper /run/root-upper/work &&
+   mount -t overlay overlay \
+       -o lowerdir=/run/root-lower,upperdir=/run/root-upper/upper,workdir=/run/root-upper/work,noatime \
+       /run/root-new &&
+   pivot_root /run/root-new /run/root-new/run/root-old; then
+    cd / || true
+    # Detach the old root and its proc/devtmpfs/lower/upper mounts. If they
+    # stay in the mount list, the /run tmpfs hides their mount points and
+    # tools that scan /proc/mounts (for example df) report errors.
+    umount -l /run/root-old 2>/dev/null || true
+    mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+    mount -t proc proc /proc 2>/dev/null || true
+fi
+
+exec /bin/busybox init

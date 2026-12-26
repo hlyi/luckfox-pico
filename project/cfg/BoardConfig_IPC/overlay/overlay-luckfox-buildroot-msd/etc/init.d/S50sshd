@@ -1,0 +1,62 @@
+#!/bin/sh
+#
+# sshd        Prepare SSH state in /userdata and start sshd.
+
+PIDFILE="/run/sshd.pid"
+
+start() {
+    printf "Starting sshd: "
+    [ -x /usr/sbin/sshd ] || { echo "SKIP (sshd not installed)"; return 0; }
+    mkdir -p /var/empty
+    chmod 755 /var/empty 2>/dev/null || true
+    chown root:root /var/empty 2>/dev/null || true
+    if [ -x /usr/libexec/ssh-setup ]; then
+        /usr/libexec/ssh-setup || { echo "FAIL (ssh-setup failed, see /run/ssh-setup.log)"; return 1; }
+    fi
+    /usr/sbin/sshd
+    rc=$?
+    if [ $rc -eq 0 ]; then
+        echo "OK"
+    else
+        echo "FAIL"
+    fi
+    return $rc
+}
+
+stop() {
+    printf "Stopping sshd: "
+    if [ -f "$PIDFILE" ]; then
+        start-stop-daemon -K -p "$PIDFILE" 2>/dev/null
+    fi
+    for p in $(pidof sshd 2>/dev/null); do
+        kill "$p" 2>/dev/null
+    done
+    rm -f "$PIDFILE"
+    echo "OK"
+}
+
+restart() {
+    stop
+    start
+}
+
+status() {
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+        echo "sshd running (PID $(cat "$PIDFILE"))"
+        return 0
+    fi
+    echo "sshd stopped"
+    return 1
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart|reload) restart ;;
+    status) status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac
+exit $?

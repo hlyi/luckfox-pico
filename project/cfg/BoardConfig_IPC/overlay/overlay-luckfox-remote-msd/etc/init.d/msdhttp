@@ -1,0 +1,93 @@
+#!/sbin/openrc-run
+#
+# Start msd_http in web mode: a tiny control server (default port 8080)
+# accepts an image URL and exposes it as a USB CD-ROM or disk. Saved URL
+# configuration is loaded from userdata and written only by explicit request.
+#
+
+description="Remote image USB CD-ROM (msd_http)"
+
+DAEMON=/usr/bin/msd_http
+PIDFILE=/var/run/msd_http.pid
+LOGFILE=/run/msd_http.log
+
+HTTP_PORT=8080
+NBD_DEV="/dev/nbd0"
+GADGET_NAME="msd"
+CHUNK_KB=64
+CACHE_KB=4096
+
+depend() {
+	need localmount
+}
+
+is_running() {
+	[ -f "$PIDFILE" ] || return 1
+	pid=$(cat "$PIDFILE" 2>/dev/null)
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+cleanup_gadget() {
+	G=/sys/kernel/config/usb_gadget/$GADGET_NAME
+	[ -d "$G" ] || return 0
+	# Clear the LUN backing file before unbinding, so the file-storage
+	# thread cannot race the DWC3 endpoint teardown.
+	[ -w "$G/functions/mass_storage.0/lun.0/file" ] && \
+		echo > "$G/functions/mass_storage.0/lun.0/file" 2>/dev/null
+	echo none > "$G/UDC" 2>/dev/null
+	rm -f "$G/configs/c.1/mass_storage.0" 2>/dev/null
+	rmdir "$G/configs/c.1/strings/0x409" 2>/dev/null
+	rmdir "$G/configs/c.1" 2>/dev/null
+	rmdir "$G/functions/mass_storage.0" 2>/dev/null
+	rmdir "$G/strings/0x409" 2>/dev/null
+	rmdir "$G" 2>/dev/null
+}
+
+start() {
+	ebegin "Starting msd_http control server on port $HTTP_PORT"
+	if is_running; then
+		eend 0
+		return 0
+	fi
+	if [ ! -x "$DAEMON" ]; then
+		eend 1 "msd_http: $DAEMON not found"
+		return 1
+	fi
+	mkdir -p /run 2>/dev/null
+	"$DAEMON" web -d --logfile "$LOGFILE" --pidfile "$PIDFILE" \
+		--port "$HTTP_PORT" --dev "$NBD_DEV" --name "$GADGET_NAME" \
+		--chunk-kb "$CHUNK_KB" --cache-kb "$CACHE_KB"
+	sleep 1
+	if is_running; then
+		eend 0
+	else
+		eend 1 "msd_http failed to start, see $LOGFILE"
+	fi
+}
+
+stop() {
+	ebegin "Stopping msd_http"
+	if is_running; then
+		pid=$(cat "$PIDFILE")
+		kill "$pid" 2>/dev/null
+		i=0
+		while kill -0 "$pid" 2>/dev/null && [ $i -lt 5 ]; do
+			sleep 1
+			i=$((i + 1))
+		done
+		kill -9 "$pid" 2>/dev/null
+	fi
+	rm -f "$PIDFILE"
+	cleanup_gadget
+	eend 0
+}
+
+status() {
+	if is_running; then
+		echo "msd_http running (PID $(cat $PIDFILE))"
+		return 0
+	else
+		echo "msd_http stopped"
+		return 1
+	fi
+}

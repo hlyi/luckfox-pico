@@ -1,0 +1,67 @@
+#!/bin/sh
+# Use the MAC address in /userdata/etc/etheraddr for eth0 when the file exists.
+
+FILE="${ETHADDR_FILE:-/userdata/etc/etheraddr}"
+IFACE="${ETHADDR_IFACE:-eth0}"
+LOG="${ETHADDR_LOG:-/run/eth-mac.log}"
+
+log() {
+    echo "eth-mac: $*" >&2
+    printf '%s\n' "eth-mac: $*" >> "$LOG" 2>/dev/null || true
+}
+
+logdir=${LOG%/*}
+[ -n "$logdir" ] || logdir=/
+mkdir -p "$logdir" 2>/dev/null || true
+
+if [ ! -e "$FILE" ]; then
+    log "no custom MAC address file ($FILE); keeping current $IFACE MAC"
+    exit 0
+fi
+
+if [ ! -f "$FILE" ] || [ ! -r "$FILE" ]; then
+    log "cannot read $FILE; keeping current $IFACE MAC"
+    exit 1
+fi
+
+mac=$(tr -d '\r' < "$FILE" | sed -n '/[^[:space:]]/{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}')
+if [ -z "$mac" ]; then
+    log "empty $FILE; keeping current $IFACE MAC"
+    exit 1
+fi
+
+mac=$(printf '%s' "$mac" | tr '-' ':' | tr 'A-F' 'a-f')
+case "$mac" in
+    [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+    *)
+        log "invalid MAC address '$mac' in $FILE; keeping current $IFACE MAC"
+        exit 1
+        ;;
+esac
+case "$mac" in
+    00:00:00:00:00:00|ff:ff:ff:ff:ff:ff)
+        log "invalid MAC address '$mac' in $FILE; keeping current $IFACE MAC"
+        exit 1
+        ;;
+esac
+
+if [ ! -d "/sys/class/net/$IFACE" ]; then
+    log "interface $IFACE not found; cannot set MAC $mac"
+    exit 1
+fi
+
+if command -v ip >/dev/null 2>&1; then
+    if ip link set dev "$IFACE" address "$mac" >> "$LOG" 2>&1; then
+        log "set $IFACE MAC address to $mac"
+        exit 0
+    fi
+fi
+if command -v ifconfig >/dev/null 2>&1; then
+    if ifconfig "$IFACE" hw ether "$mac" >> "$LOG" 2>&1; then
+        log "set $IFACE MAC address to $mac"
+        exit 0
+    fi
+fi
+
+log "failed to set $IFACE MAC address to $mac"
+exit 1

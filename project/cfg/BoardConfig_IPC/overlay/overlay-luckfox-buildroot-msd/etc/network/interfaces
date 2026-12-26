@@ -1,0 +1,9 @@
+# Default DHCP configuration for eth0.
+# /etc/init.d/S40network is used instead of ifupdown.
+# To use a static address, run netconfig (see README).
+auto lo
+iface lo inet loopback
+
+auto eth0
+iface eth0 inet dhcp
+    udhcpc_opts -b -T 1 -t 1 -A 1
