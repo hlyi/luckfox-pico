@@ -1,0 +1,56 @@
+#!/bin/sh
+# Invert the heartbeat LED while eth0 has a link.
+# Link up: invert=1. Link down: invert=0 (normal heartbeat).
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+IFACE="${LED_LINK_IFACE:-eth0}"
+NET_DIR="${LED_LINK_NET_DIR:-/sys/class/net}"
+LED_DIR="${LED_LINK_LED_DIR:-/sys/class/leds/work}"
+CARRIER="$NET_DIR/$IFACE/carrier"
+INVERT="$LED_DIR/invert"
+INTERVAL="${LED_LINK_INTERVAL:-1}"
+LOG="${LED_LINK_LOG:-/run/led-link.log}"
+
+logdir=${LOG%/*}
+[ -n "$logdir" ] || logdir=/
+mkdir -p "$logdir" 2>/dev/null || true
+
+log() {
+    printf 'led-link: %s\n' "$*" >> "$LOG" 2>/dev/null || true
+}
+
+find_invert() {
+    [ -e "$INVERT" ] && return 0
+    for f in /sys/class/leds/*/invert; do
+        if [ -e "$f" ]; then
+            INVERT="$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+link_up() {
+    [ -r "$CARRIER" ] || return 1
+    [ "$(cat "$CARRIER" 2>/dev/null)" = "1" ]
+}
+
+state=
+while :; do
+    if link_up; then
+        want=1
+    else
+        want=0
+    fi
+    if find_invert && [ "$want" != "$state" ]; then
+        if echo "$want" > "$INVERT" 2>/dev/null; then
+            state=$want
+            if [ "$want" = 1 ]; then
+                log "$IFACE link up, heartbeat inverted"
+            else
+                log "$IFACE link down, normal heartbeat"
+            fi
+        fi
+    fi
+    sleep "$INTERVAL"
+done

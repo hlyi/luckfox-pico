@@ -5,11 +5,13 @@ function change_mode() {
 
     for f in \
         etc/init.d/S40network \
+        etc/init.d/S45led \
         etc/init.d/S49time-sync \
         etc/init.d/S50sshd \
         etc/init.d/S90crond \
         etc/init.d/S99msdhttp \
         usr/libexec/eth-mac \
+        usr/libexec/led-link \
         usr/libexec/network-config \
         usr/libexec/root-overlay-init \
         usr/libexec/sd-automount \
