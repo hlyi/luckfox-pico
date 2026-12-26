@@ -405,6 +405,36 @@ initramfs, so that old env panics with `VFS: Unable to mount root fs on
 unknown-block(1,0)`. The `ro` option makes the read-only root mount explicit;
 the kernel also defaults to read-only.
 
+### Update rootfs files without flashing
+
+You can replace a file in the real read-only root (`ubi0:rootfs`) without
+flashing `rootfs.img`. You do not need `/userdata` for this. Copy the new
+files to `/tmp` (tmpfs), then mount `ubi0:rootfs` a second time with
+read-only, remount it read-write, copy the files, and reboot:
+
+```sh
+mkdir -p /mnt/rootfs
+mount -t ubifs -o ro ubi0:rootfs /mnt/rootfs
+mount -o remount,rw /mnt/rootfs
+cp /tmp/led-link /mnt/rootfs/usr/libexec/led-link
+cp /tmp/S45led /mnt/rootfs/etc/init.d/S45led
+chmod 755 /mnt/rootfs/usr/libexec/led-link /mnt/rootfs/etc/init.d/S45led
+sync
+mount -o remount,ro /mnt/rootfs
+umount /mnt/rootfs
+reboot
+```
+
+This writes to the flash root filesystem once, so it is not wear-free.
+`/userdata`, the network settings, and the SSH keys are not changed.
+Do not change files that are open while the overlay is active. Update
+the files, then reboot. After the reboot, the overlay uses the updated
+read-only root as its lower layer.
+
+A simpler option for a temporary test is to copy files to `/` and run
+the init script. Writes to `/` go to the tmpfs upper layer, so they are
+lost on reboot.
+
 `sysdrv/tools/board/buildroot/luckfox_pico_msd_defconfig` selects BusyBox
 mdev, `ntp`, `openssh`, and `libmd` (and keeps `ifupdown-scripts` off). The
 CA bundle at `/etc/ssl/certs/ca-certificates.crt` is installed by the
